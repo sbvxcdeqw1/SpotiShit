@@ -10,6 +10,9 @@
     <Icon Id="SpotiShit.ico" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="SpotiShit.ico" />
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Запустить SpotiShit" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#SpotiShitExe]" />
     <Property Id="PREVIOUSINSTALLFOLDER" Secure="yes">
       <RegistrySearch Id="FindPreviousInstallFolder" Root="HKCU"
                       Key="Software\SpotiShit\Installer" Name="InstallFolder" Type="raw" />
@@ -19,12 +22,20 @@
     </SetProperty>
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
     <UIRef Id="WixUI_InstallDir" />
+    <CustomAction Id="LaunchSpotiShitAfterSetup" BinaryKey="WixCA" DllEntry="WixShellExec"
+                  Impersonate="yes" Return="ignore" />
+    <UI>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction"
+               Value="LaunchSpotiShitAfterSetup" Order="1">
+        WIXUI_EXITDIALOGOPTIONALCHECKBOX = "1" AND NOT Installed
+      </Publish>
+    </UI>
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
         <Directory Id="INSTALLFOLDER" Name="SpotiShit">
           <Component Id="Player" Guid="02C39130-EE29-4887-B3FA-F83917CF6B07">
-            <File Source="$(var.BundleRoot)\SpotiShit.exe" />
+            <File Id="SpotiShitExe" Source="$(var.BundleRoot)\SpotiShit.exe" />
             <File Source="$(var.BundleRoot)\WebView2Loader.dll" />
             <File Source="$(var.SourceRoot)\installer\PsstFast-Vless.ps1" />
             <File Source="$(var.SourceRoot)\installer\Start-Psst-Soloist.ps1" />
@@ -53,6 +64,14 @@
           </Directory>
         </Directory>
       </Directory>
+      <Directory Id="DesktopFolder">
+        <Component Id="DesktopLaunchShortcut" Guid="A365EB36-E870-46C9-B38C-82BA9E08E209">
+          <Shortcut Id="LaunchSpotiShitFromDesktop" Name="SpotiShit"
+                    Target="[#SpotiShitExe]" WorkingDirectory="INSTALLFOLDER" Icon="SpotiShit.ico" />
+          <RegistryValue Root="HKCU" Key="Software\SpotiShit\Installer" Name="DesktopShortcut"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
       <Directory Id="ProgramMenuFolder">
         <Directory Id="ApplicationProgramsFolder" Name="SpotiShit">
           <Component Id="MenuShortcuts" Guid="B774116F-0D8B-4A18-85E1-429247B6D6BB">
@@ -75,6 +94,7 @@
       <ComponentRef Id="Xray" />
       <ComponentRef Id="SoloistImportFolder" />
       <ComponentRef Id="MenuShortcuts" />
+      <ComponentRef Id="DesktopLaunchShortcut" />
     </Feature>
   </Product>
 </Wix>

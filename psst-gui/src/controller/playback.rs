@@ -980,7 +980,7 @@ where
                     self.restored = false;
                     data.playback.queue.clear();
                 } else {
-                    data.error_alert("Для Spotify DJ нужен привязанный Soloist.");
+                    data.error_alert("Откройте «Настроить Spotify Soloist» в меню «Пуск», выберите soloist.exe и завершите привязку.");
                 }
                 ctx.set_handled();
             }

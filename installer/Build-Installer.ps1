@@ -48,7 +48,7 @@ try {
     & (Join-Path $WixPath 'candle.exe') @compileArgs
     if ($LASTEXITCODE -ne 0) { throw "WiX candle failed with code $LASTEXITCODE." }
 
-    & (Join-Path $WixPath 'light.exe') -nologo -ext WixUIExtension -cultures:ru-ru -out $package $object
+    & (Join-Path $WixPath 'light.exe') -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:ru-ru -out $package $object
     if ($LASTEXITCODE -ne 0) { throw "WiX light failed with code $LASTEXITCODE." }
 
     $destination = Join-Path $BundleRoot 'SpotiShit-Setup-x64.msi'
