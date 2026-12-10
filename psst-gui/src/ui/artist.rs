@@ -1,33 +1,124 @@
+use std::sync::Arc;
+
 use druid::{
+    im::Vector,
     kurbo::Circle,
-    widget::{CrossAxisAlignment, Either, Flex, Label, LabelText, LineBreaking, List, Scroll},
-    Data, Insets, LensExt, LocalizedString, Menu, MenuItem, Selector, Size, UnitPoint, Widget,
-    WidgetExt,
+    widget::{Button, CrossAxisAlignment, Either, Flex, Label, LineBreaking, List, Scroll},
+    Lens, LensExt, LocalizedString, Menu, MenuItem, Selector, Size, UnitPoint, Widget, WidgetExt,
 };
 
 use crate::{
     cmd,
     data::{
-        AppState, Artist, ArtistAlbums, ArtistDetail, ArtistInfo, ArtistLink, ArtistOverview,
-        Cached, Ctx, Nav, WithCtx,
+        Album, AppState, Artist, ArtistAlbums, ArtistDetail, ArtistInfo, ArtistLink,
+        ArtistOverview, ArtistTracks, Cached, Ctx, Nav, Track, WithCtx,
     },
-    ui::utils::{stat_row, InfoLayout},
     webapi::WebApi,
     widget::{Async, Empty, MyWidgetExt, RemoteImage},
 };
 
 use super::{
-    album, theme,
+    album, playable, theme, track,
     utils::{self},
 };
 
 pub const LOAD_DETAIL: Selector<ArtistLink> = Selector::new("app.artist.load-detail");
+pub const LOAD_ALL_TRACKS: Selector<(ArtistLink, Option<ArtistAlbums>)> =
+    Selector::new("app.artist.load-all-tracks");
 
 pub fn detail_widget() -> impl Widget<AppState> {
     Flex::column()
-        .with_child(async_artist_info().padding((theme::grid(1.0), 0.0)))
-        .with_child(async_albums_widget().padding((theme::grid(1.0), 0.0)))
-        .with_child(async_related_widget().padding((theme::grid(1.0), 0.0)))
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_child(async_artist_info())
+        .with_child(
+            Flex::row()
+                .with_flex_child(theme::section_title("Популярные треки").align_left(), 1.0)
+                .with_child(
+                    Button::new("Все треки").on_click(|ctx, data: &mut AppState, _| {
+                        if let Nav::ArtistDetail(artist) = &data.nav {
+                            ctx.submit_command(
+                                cmd::NAVIGATE.with(Nav::ArtistTracks(artist.clone())),
+                            );
+                        }
+                    }),
+                )
+                .expand_width()
+                .padding((0.0, 18.0, 0.0, 8.0)),
+        )
+        .with_child(overview_section(popular_tracks_widget))
+        .with_child(async_albums_widget())
+        .with_child(overview_section(|| {
+            biography_widget().lens(Ctx::map(Cached::data.then(ArtistOverview::info)))
+        }))
+        .with_child(overview_section(|| {
+            related_widget().lens(Ctx::data().then(Cached::data.then(ArtistOverview::related)))
+        }))
+        .padding((8.0, 10.0, 8.0, 24.0))
+}
+
+pub fn all_tracks_widget() -> impl Widget<AppState> {
+    Async::new(
+        utils::spinner_widget,
+        loaded_all_tracks,
+        utils::error_widget,
+    )
+    .lens(
+        Ctx::make(
+            AppState::common_ctx,
+            AppState::artist_detail.then(ArtistDetail::tracks),
+        )
+        .then(Ctx::in_promise()),
+    )
+}
+
+pub fn attach_tracks_loader(widget: impl Widget<AppState> + 'static) -> impl Widget<AppState> {
+    widget.on_command_async(
+        LOAD_ALL_TRACKS,
+        |(artist, albums)| WebApi::global().get_artist_tracks(artist, albums),
+        |_, data, (artist, _)| data.artist_detail.tracks.defer(artist),
+        |_, data, ((artist, _), result)| data.artist_detail.tracks.update((artist, result)),
+    )
+}
+
+fn loaded_all_tracks() -> impl Widget<WithCtx<ArtistTracks>> {
+    Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_child(Either::new(
+            |tracks: &WithCtx<ArtistTracks>, _| tracks.data.failed_releases > 0,
+            Flex::row()
+                .with_flex_child(
+                    Label::dynamic(|tracks: &WithCtx<ArtistTracks>, _| {
+                        format!(
+                            "Не удалось загрузить релизы ({})",
+                            tracks.data.failed_releases
+                        )
+                    })
+                    .with_line_break_mode(LineBreaking::WordWrap),
+                    1.0,
+                )
+                .with_child(Button::new("Повторить").on_click(
+                    |ctx, tracks: &mut WithCtx<ArtistTracks>, _| {
+                        ctx.submit_command(
+                            LOAD_ALL_TRACKS.with((tracks.data.artist.clone(), None)),
+                        );
+                    },
+                ))
+                .padding(8.0),
+            Empty,
+        ))
+        .with_child(Either::new(
+            |tracks: &WithCtx<ArtistTracks>, _| tracks.data.tracks.is_empty(),
+            Label::new("Треки не найдены").padding(12.0),
+            playable::list_widget(playable::Display {
+                track: track::Display {
+                    title: true,
+                    artist: true,
+                    album: true,
+                    cover: true,
+                    ..track::Display::empty()
+                },
+            }),
+        ))
 }
 
 fn async_albums_widget() -> impl Widget<AppState> {
@@ -69,11 +160,16 @@ fn async_artist_info() -> impl Widget<AppState> {
     )
 }
 
-/// Renders part of the promise loaded by `async_artist_info`; intentionally
-/// has no `LOAD_DETAIL` handler of its own.
-fn async_related_widget() -> impl Widget<AppState> {
-    Async::new(utils::spinner_widget, related_widget, utils::error_widget)
-        .lens(AppState::artist_detail.then(ArtistDetail::overview))
+fn overview_section<W: Widget<WithCtx<Cached<ArtistOverview>>> + 'static>(
+    section: impl Fn() -> W + 'static,
+) -> impl Widget<AppState> {
+    Async::new(|| Empty, section, || Empty).lens(
+        Ctx::make(
+            AppState::common_ctx,
+            AppState::artist_detail.then(ArtistDetail::overview),
+        )
+        .then(Ctx::in_promise()),
+    )
 }
 
 pub fn artist_widget(horizontal: bool) -> impl Widget<Artist> {
@@ -90,9 +186,9 @@ pub fn artist_widget(horizontal: bool) -> impl Widget<Artist> {
             .with_child(
                 Label::raw()
                     .with_font(theme::UI_FONT_MEDIUM)
-                    .align_horizontal(UnitPoint::CENTER)
+                    .align_horizontal(UnitPoint::LEFT)
                     .align_vertical(UnitPoint::TOP)
-                    .fix_size(theme::grid(16.0), theme::grid(8.0))
+                    .fix_size(theme::grid(16.0), theme::grid(10.0))
                     .lens(Artist::name),
             )
     } else {
@@ -139,86 +235,143 @@ pub fn cover_widget(size: f64) -> impl Widget<Artist> {
 }
 
 fn artist_info_widget() -> impl Widget<WithCtx<ArtistInfo>> {
-    let size = theme::grid(16.0);
+    let size = 152.0;
 
-    let artist_image = RemoteImage::new(
-        utils::placeholder_widget(),
-        move |artist: &ArtistInfo, _| Some(artist.main_image.clone()),
-    )
+    let artist_image = RemoteImage::new(utils::placeholder_widget(), |artist: &ArtistInfo, _| {
+        (!artist.main_image.is_empty()).then(|| artist.main_image.clone())
+    })
     .fix_size(size, size)
-    .clip(Size::new(size, size).to_rounded_rect(4.0))
+    .clip(Size::new(size, size).to_rounded_rect(12.0))
     .lens(Ctx::data());
 
-    let biography = Scroll::new(
-        Label::new(|data: &ArtistInfo, _env: &_| data.bio.clone())
-            .with_line_break_mode(LineBreaking::WordWrap)
-            .with_text_size(theme::TEXT_SIZE_NORMAL)
-            .lens(Ctx::data()),
-    )
-    .vertical();
-
-    let artist_stats = Flex::column()
-        .with_child(stat_row("Followers:", |info: &ArtistInfo| {
-            utils::format_number_with_commas(info.stats.followers)
-        }))
-        .with_default_spacer()
-        .with_child(stat_row("Monthly Listeners:", |info: &ArtistInfo| {
-            utils::format_number_with_commas(info.stats.monthly_listeners)
-        }))
-        .with_default_spacer()
-        .with_child(Either::new(
-            |ctx: &WithCtx<ArtistInfo>, _| ctx.data.stats.world_rank > 0,
-            stat_row("Ranking:", |info: &ArtistInfo| {
-                format!(
-                    "#{} in the world",
-                    utils::format_number_with_commas(info.stats.world_rank)
-                )
-            }),
-            Empty,
-        ));
-
-    Flex::row()
-        .with_child(artist_image)
-        .with_spacer(theme::grid(1.0))
-        .with_flex_child(
-            Flex::row().with_flex_child(InfoLayout::new(biography, artist_stats), 1.0),
-            1.0,
+    let title = theme::page_title(|artist: &WithCtx<ArtistInfo>, _env: &_| artist.ctx.nav.title());
+    let listener_count = Label::dynamic(|artist: &WithCtx<ArtistInfo>, _| {
+        format!(
+            "{} monthly listeners",
+            utils::format_number_with_commas(artist.data.stats.monthly_listeners)
         )
-        .context_menu(|artist| artist_info_menu(&artist.data))
-        .padding((0.0, theme::grid(1.0))) // Keep overall vertical padding
+    })
+    .with_text_size(15.0)
+    .with_line_break_mode(LineBreaking::WordWrap);
+    let metrics = Label::dynamic(|artist: &WithCtx<ArtistInfo>, _| {
+        let stats = &artist.data.stats;
+        let mut parts = Vec::new();
+        if stats.followers > 0 {
+            parts.push(format!(
+                "{} followers",
+                utils::format_number_with_commas(stats.followers)
+            ));
+        }
+        if stats.world_rank > 0 {
+            parts.push(format!("#{} worldwide", stats.world_rank));
+        }
+        parts.join("  ·  ")
+    })
+    .with_text_color(theme::PLACEHOLDER_COLOR)
+    .with_line_break_mode(LineBreaking::WordWrap);
+
+    theme::panel(
+        Flex::row()
+            .with_child(artist_image)
+            .with_spacer(22.0)
+            .with_flex_child(
+                Flex::column()
+                    .cross_axis_alignment(CrossAxisAlignment::Start)
+                    .with_child(title)
+                    .with_spacer(7.0)
+                    .with_child(Either::new(
+                        |artist: &WithCtx<ArtistInfo>, _| artist.data.stats.monthly_listeners > 0,
+                        listener_count,
+                        Empty,
+                    ))
+                    .with_spacer(5.0)
+                    .with_child(metrics),
+                1.0,
+            ),
+        theme::HERO_SURFACE,
+    )
+    .context_menu(|artist| artist_info_menu(&artist.data))
 }
 
 fn albums_widget() -> impl Widget<WithCtx<ArtistAlbums>> {
     Flex::column()
         .cross_axis_alignment(CrossAxisAlignment::Start)
-        .with_child(header_widget("Albums"))
-        .with_child(List::new(|| album::album_widget(false)).lens(Ctx::map(ArtistAlbums::albums)))
-        .with_child(header_widget("Singles"))
-        .with_child(List::new(|| album::album_widget(false)).lens(Ctx::map(ArtistAlbums::singles)))
-        .with_child(header_widget("Compilations"))
-        .with_child(
-            List::new(|| album::album_widget(false)).lens(Ctx::map(ArtistAlbums::compilations)),
-        )
-        .with_child(header_widget("Appears On"))
-        .with_child(
-            List::new(|| album::album_widget(false)).lens(Ctx::map(ArtistAlbums::appears_on)),
-        )
+        .with_child(album_shelf("Дискография", ArtistAlbums::albums))
+        .with_child(album_shelf("Синглы", ArtistAlbums::singles))
+        .with_child(album_shelf("Сборники", ArtistAlbums::compilations))
+        .with_child(album_shelf("Участие в релизах", ArtistAlbums::appears_on))
 }
 
-fn related_widget() -> impl Widget<Cached<ArtistOverview>> {
-    Flex::column()
-        .cross_axis_alignment(CrossAxisAlignment::Start)
-        .with_child(header_widget("Related Artists"))
-        .with_child(List::new(|| artist_widget(false)))
-        .lens(Cached::data.then(ArtistOverview::related))
+fn album_shelf(
+    title: &'static str,
+    lens: impl Lens<ArtistAlbums, Vector<Arc<Album>>> + 'static,
+) -> impl Widget<WithCtx<ArtistAlbums>> {
+    Either::new(
+        |albums: &WithCtx<Vector<Arc<Album>>>, _| albums.data.is_empty(),
+        Empty,
+        Flex::column()
+            .cross_axis_alignment(CrossAxisAlignment::Start)
+            .with_child(theme::section_title(title).padding((0.0, 22.0, 0.0, 10.0)))
+            .with_child(
+                Scroll::new(
+                    List::new(|| album::album_widget(true))
+                        .horizontal()
+                        .with_spacing(8.0),
+                )
+                .horizontal(),
+            ),
+    )
+    .lens(Ctx::map(lens))
 }
 
-fn header_widget<T: Data>(text: impl Into<LabelText<T>>) -> impl Widget<T> {
-    Label::new(text)
-        .with_font(theme::UI_FONT_MEDIUM)
-        .with_text_color(theme::PLACEHOLDER_COLOR)
-        .with_text_size(theme::TEXT_SIZE_SMALL)
-        .padding(Insets::new(0.0, theme::grid(2.0), 0.0, theme::grid(1.0)))
+fn popular_tracks_widget() -> impl Widget<WithCtx<Cached<ArtistOverview>>> {
+    Either::new(
+        |tracks: &WithCtx<Vector<Arc<Track>>>, _| tracks.data.is_empty(),
+        Empty,
+        playable::list_widget(playable::Display {
+            track: track::Display {
+                title: true,
+                artist: true,
+                cover: true,
+                ..track::Display::empty()
+            },
+        }),
+    )
+    .lens(Ctx::map(Cached::data.then(ArtistOverview::top_tracks)))
+}
+
+fn biography_widget() -> impl Widget<WithCtx<ArtistInfo>> {
+    Either::new(
+        |artist: &WithCtx<ArtistInfo>, _| artist.data.bio.trim().is_empty(),
+        Empty,
+        Flex::column()
+            .cross_axis_alignment(CrossAxisAlignment::Start)
+            .with_child(theme::section_title("Об исполнителе").padding((0.0, 22.0, 0.0, 10.0)))
+            .with_child(theme::panel(
+                Label::new(|artist: &WithCtx<ArtistInfo>, _env: &_| artist.data.bio.clone())
+                    .with_line_break_mode(LineBreaking::WordWrap)
+                    .align_left(),
+                theme::GREY_600,
+            )),
+    )
+}
+
+fn related_widget() -> impl Widget<Vector<Artist>> {
+    Either::new(
+        |artists: &Vector<Artist>, _| artists.is_empty(),
+        Empty,
+        Flex::column()
+            .cross_axis_alignment(CrossAxisAlignment::Start)
+            .with_child(theme::section_title("Похожие исполнители").padding((0.0, 22.0, 0.0, 10.0)))
+            .with_child(
+                Scroll::new(
+                    List::new(|| artist_widget(true))
+                        .horizontal()
+                        .with_spacing(8.0),
+                )
+                .horizontal(),
+            ),
+    )
 }
 
 fn artist_info_menu(artist: &ArtistInfo) -> Menu<AppState> {
@@ -259,7 +412,8 @@ fn artist_menu(artist: &ArtistLink) -> Menu<AppState> {
 
     menu = menu.entry(
         MenuItem::new(
-            LocalizedString::new("menu-item-copy-link").with_placeholder("Copy Link to Artist"),
+            LocalizedString::new("menu-item-copy-link")
+                .with_placeholder("Скопировать ссылку на исполнителя"),
         )
         .command(cmd::COPY.with(artist.url())),
     );

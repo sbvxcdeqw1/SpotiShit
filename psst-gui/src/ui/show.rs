@@ -210,7 +210,8 @@ fn show_menu(show: &Arc<Show>, library: &Arc<Library>) -> Menu<AppState> {
 
     menu = menu.entry(
         MenuItem::new(
-            LocalizedString::new("menu-item-copy-link").with_placeholder("Copy Link to Show"),
+            LocalizedString::new("menu-item-copy-link")
+                .with_placeholder("Скопировать ссылку на подкаст"),
         )
         .command(cmd::COPY.with(show.link().url())),
     );
@@ -220,14 +221,15 @@ fn show_menu(show: &Arc<Show>, library: &Arc<Library>) -> Menu<AppState> {
     if library.contains_show(show) {
         menu = menu.entry(
             MenuItem::new(
-                LocalizedString::new("menu-item-remove-from-library").with_placeholder("Unfollow"),
+                LocalizedString::new("menu-item-remove-from-library")
+                    .with_placeholder("Отписаться"),
             )
             .command(library::UNSAVE_SHOW.with(show.link())),
         );
     } else {
         menu = menu.entry(
             MenuItem::new(
-                LocalizedString::new("menu-item-save-to-library").with_placeholder("Follow"),
+                LocalizedString::new("menu-item-save-to-library").with_placeholder("Подписаться"),
             )
             .command(library::SAVE_SHOW.with(show.clone())),
         );

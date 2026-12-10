@@ -55,10 +55,6 @@ impl Album {
             .unwrap_or_default()
     }
 
-    pub fn image(&self, width: f64, height: f64) -> Option<&Image> {
-        Image::at_least_of_size(&self.images, width, height)
-    }
-
     pub fn url(&self) -> String {
         format!("https://open.spotify.com/album/{id}", id = self.id)
     }

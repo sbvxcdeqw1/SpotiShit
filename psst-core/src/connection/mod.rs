@@ -192,6 +192,7 @@ impl Transport {
             if let Err(err) = stream.set_write_timeout(Some(NET_IO_TIMEOUT)) {
                 log::warn!("failed to set TCP write timeout: {err:?}");
             }
+            stream.set_read_timeout(Some(NET_IO_TIMEOUT))?;
             log::info!("successfully connected to AP: {ap}");
             return Self::exchange_keys(stream);
         }

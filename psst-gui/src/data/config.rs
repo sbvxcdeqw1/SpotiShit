@@ -1,13 +1,10 @@
 use std::{
     env::{self, VarError},
-    fs::{self, File, OpenOptions},
-    io::{BufReader, BufWriter},
+    fs::{self, File},
+    io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
-
-#[cfg(target_family = "unix")]
-use std::os::unix::fs::OpenOptionsExt;
 
 use druid::{Data, Lens, Size};
 use platform_dirs::AppDirs;
@@ -20,7 +17,7 @@ use psst_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{LastEpisode, Nav, Promise, QueueBehavior, SliderScrollScale, TrackId};
+use super::{LastEpisode, LastTrack, Nav, Promise, QueueBehavior, SliderScrollScale, TrackId};
 use crate::ui::theme;
 
 #[derive(Clone, Debug, Data, Lens)]
@@ -31,6 +28,8 @@ pub struct Preferences {
     pub cache_size: Promise<u64, (), ()>,
     pub auth: Authentication,
     pub lastfm_auth_result: Option<String>,
+    pub vless_pending: bool,
+    pub vless_status: Option<String>,
 }
 
 impl Preferences {
@@ -51,7 +50,8 @@ pub enum PreferencesTab {
     General,
     Account,
     Cache,
-    About,
+    #[cfg(windows)]
+    Resources,
 }
 
 #[derive(Clone, Debug, Data, Lens)]
@@ -107,6 +107,49 @@ const APP_NAME: &str = "Psst";
 const CONFIG_FILENAME: &str = "config.json";
 const PROXY_ENV_VAR: &str = "SOCKS_PROXY";
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn playback_settings_survive_replacing_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config: Config = serde_json::from_str(r#"{"volume":0.65}"#).unwrap();
+        config.save_in(dir.path()).unwrap();
+
+        let track: Arc<super::super::Track> = serde_json::from_value(serde_json::json!({
+            "id": "0000000000000000000001",
+            "name": "Saved track",
+            "artists": [],
+            "duration_ms": 180_000,
+            "disc_number": 1,
+            "track_number": 2,
+            "explicit": false,
+            "is_local": false
+        }))
+        .unwrap();
+        config.last_track = Some(track.id);
+        config.last_track_details = Some(LastTrack::from_track(&track));
+        config.last_position = Duration::from_secs(31);
+        config.volume = 0.25;
+        config.save_in(dir.path()).unwrap();
+
+        let saved: Config =
+            serde_json::from_reader(File::open(dir.path().join(CONFIG_FILENAME)).unwrap()).unwrap();
+        let restored = saved
+            .last_track_details
+            .unwrap()
+            .restore(saved.last_track.unwrap())
+            .unwrap();
+        assert_eq!(saved.volume, 0.25);
+        assert_eq!(saved.last_position, Duration::from_secs(31));
+        assert_eq!(restored.id, track.id);
+        assert_eq!(restored.name, track.name);
+        assert_eq!(restored.duration, track.duration);
+    }
+}
+
 #[derive(Clone, Debug, Data, Lens, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -118,11 +161,17 @@ pub struct Config {
     #[serde(deserialize_with = "deserialize_last_route")]
     pub last_route: Option<Nav>,
     pub last_track: Option<TrackId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_track_details: Option<LastTrack>,
     pub last_episode: Option<LastEpisode>,
     pub last_position: Duration,
     pub queue_behavior: QueueBehavior,
+    #[serde(rename = "track_covers_enabled")]
     pub show_track_cover: bool,
     pub window_size: Size,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_placement: Option<WindowPlacement>,
     pub slider_scroll_scale: SliderScrollScale,
     pub sort_order: SortOrder,
     pub sort_criteria: SortCriteria,
@@ -138,6 +187,16 @@ pub struct Config {
     /// Cached Web API OAuth token (access + refresh + expiry).
     #[data(ignore)]
     webapi_token: Option<WebApiToken>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Data, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowPlacement {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub maximized: bool,
 }
 
 /// Routes come and go between versions.  A saved route this build no longer
@@ -159,11 +218,14 @@ impl Default for Config {
             volume: 1.0,
             last_route: Default::default(),
             last_track: Default::default(),
+            last_track_details: None,
             last_episode: Default::default(),
             last_position: Default::default(),
             queue_behavior: Default::default(),
-            show_track_cover: Default::default(),
+            show_track_cover: true,
             window_size: Size::new(theme::grid(80.0), theme::grid(100.0)),
+            #[cfg(windows)]
+            window_placement: None,
             slider_scroll_scale: Default::default(),
             sort_order: Default::default(),
             sort_criteria: Default::default(),
@@ -217,20 +279,24 @@ impl Config {
     }
 
     pub fn save(&self) {
-        let dir = Self::config_dir().expect("Failed to get config dir");
-        let path = Self::config_path().expect("Failed to get config path");
-        mkdir_if_not_exists(&dir).expect("Failed to create config dir");
+        if let Some(dir) = Self::config_dir() {
+            if let Err(error) = self.save_in(&dir) {
+                log::error!("Failed to save configuration: {error}");
+            }
+        }
+    }
 
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(target_family = "unix")]
-        options.mode(0o600);
-
-        let file = options.open(&path).expect("Failed to create config");
-        let writer = BufWriter::new(file);
-
-        serde_json::to_writer_pretty(writer, self).expect("Failed to write config");
-        log::info!("saved config: {:?}", path);
+    fn save_in(&self, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        mkdir_if_not_exists(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        {
+            let mut writer = BufWriter::new(file.as_file_mut());
+            serde_json::to_writer_pretty(&mut writer, self)?;
+            writer.flush()?;
+        }
+        file.as_file().sync_all()?;
+        file.persist(dir.join(CONFIG_FILENAME))?;
+        Ok(())
     }
 
     pub fn has_credentials(&self) -> bool {

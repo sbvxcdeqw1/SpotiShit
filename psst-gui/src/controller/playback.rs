@@ -1,14 +1,14 @@
 use std::{
     sync::Arc,
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::Sender;
 use druid::{
     im::Vector,
     widget::{prelude::*, Controller},
-    Code, ExtEventSink, KbKey, WindowHandle,
+    Code, ExtEventSink, KbKey, Selector, Target, TimerToken, WindowHandle,
 };
 use psst_core::{
     audio::{normalize::NormalizationLevel, output::DefaultAudioOutput},
@@ -28,24 +28,37 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     cmd,
-    data::Nav,
     data::{
-        AppState, Config, NowPlaying, Playable, Playback, PlaybackOrigin, PlaybackState,
-        QueueBehavior, QueueEntry, TrackId,
+        AppState, Config, Playable, Playback, PlaybackOrigin, PlaybackState, QueueBehavior,
+        QueueEntry, TrackId,
     },
-    ui::lyrics,
+    soloist::{self, Request, Snapshot},
+    widget::remote_image,
 };
+
+const LOCAL_PLAYER_READY: Selector<Result<Sender<PlayerEvent>, String>> =
+    Selector::new("app.local-player-ready");
 
 pub struct PlaybackController {
     sender: Option<Sender<PlayerEvent>>,
     thread: Option<JoinHandle<()>>,
-    output: Option<DefaultAudioOutput>,
+    pending_local_play: Option<usize>,
     media_controls: Option<MediaControls>,
     has_scrobbled: bool,
     scrobbler: Option<Scrobbler>,
     startup: bool,
     restored: bool,
     resume_at: Option<(ItemId, Duration)>,
+    soloist: Option<soloist::Client>,
+    soloist_selected: bool,
+    observe_soloist: bool,
+    awaiting_soloist: Option<(ItemId, Option<String>)>,
+    soloist_clock: Option<(Instant, Duration, f64)>,
+    pending_seek: Option<(ItemId, Duration, Instant)>,
+    pending_soloist_volume: Option<(u8, Instant)>,
+    received_soloist_volume: Option<f64>,
+    progress_timer: Option<TimerToken>,
+    ordered_position: Option<usize>,
 }
 fn init_scrobbler_instance(data: &AppState) -> Option<Scrobbler> {
     if data.config.lastfm_enable {
@@ -78,13 +91,23 @@ impl PlaybackController {
         Self {
             sender: None,
             thread: None,
-            output: None,
+            pending_local_play: None,
             media_controls: None,
             has_scrobbled: false,
             scrobbler: None,
             startup: true,
             restored: false,
             resume_at: None,
+            soloist: None,
+            soloist_selected: false,
+            observe_soloist: true,
+            awaiting_soloist: None,
+            soloist_clock: None,
+            pending_seek: None,
+            pending_soloist_volume: None,
+            received_soloist_volume: None,
+            progress_timer: None,
+            ordered_position: None,
         }
     }
 
@@ -94,32 +117,35 @@ impl PlaybackController {
         config: PlaybackConfig,
         event_sink: ExtEventSink,
         widget_id: WidgetId,
-        #[allow(unused_variables)] window: &WindowHandle,
     ) {
-        let output = DefaultAudioOutput::open().unwrap();
-        let cache_dir = Config::cache_dir().unwrap();
-        let proxy_url = Config::proxy();
-        let player = Player::new(
-            session.clone(),
-            Cdn::new(session, proxy_url.as_deref()).unwrap(),
-            Cache::new(cache_dir).unwrap(),
-            config,
-            &output,
-        );
-
-        self.media_controls = Self::create_media_controls(player.sender(), window)
-            .map_err(|err| log::error!("failed to connect to media control interface: {err:?}"))
-            .ok();
-
-        self.sender = Some(player.sender());
         self.thread = Some(thread::spawn(move || {
-            Self::service_events(player, event_sink, widget_id);
+            let result = (|| {
+                let output = DefaultAudioOutput::open().map_err(|error| error.to_string())?;
+                let cache_dir = Config::cache_dir().ok_or("Недоступен каталог кэша.")?;
+                let cache = Cache::new(cache_dir).map_err(|error| error.to_string())?;
+                let cdn = Cdn::new(session.clone(), Config::proxy().as_deref())
+                    .map_err(|error| error.to_string())?;
+                let player = Player::new(session, cdn, cache, config, &output);
+                Ok::<_, String>((output, player))
+            })();
+            match result {
+                Ok((_output, player)) => {
+                    if event_sink
+                        .submit_command(LOCAL_PLAYER_READY, Ok(player.sender()), widget_id)
+                        .is_ok()
+                    {
+                        Self::service_events(player, event_sink, widget_id);
+                    }
+                }
+                Err(error) => {
+                    let _ = event_sink.submit_command(LOCAL_PLAYER_READY, Err(error), widget_id);
+                }
+            }
         }));
-        self.output.replace(output);
     }
 
     fn service_events(mut player: Player, event_sink: ExtEventSink, widget_id: WidgetId) {
-        for event in player.receiver() {
+        while let Some(event) = player.next_event() {
             // Forward events that affect the UI state to the UI thread.
             match &event {
                 PlayerEvent::Loading { item } => {
@@ -159,19 +185,31 @@ impl PlaybackController {
                         .submit_command(cmd::PLAYBACK_STOPPED, (), widget_id)
                         .unwrap();
                 }
-                PlayerEvent::Loaded {
-                    item,
-                    result: Err(err),
-                } => {
+                PlayerEvent::LoadFailed { item, error: err } => {
                     // No audio file, retrying will not help.
                     if matches!(err, Error::MediaFileNotFound) {
                         event_sink
                             .submit_command(cmd::PLAYBACK_UNPLAYABLE, item.item_id, widget_id)
                             .unwrap();
                     }
-                    event_sink
-                        .submit_command(cmd::PLAYBACK_LOAD_FAILED, err.to_string(), widget_id)
-                        .unwrap();
+                    if matches!(err, Error::AudioKeyRejected) {
+                        let _ = event_sink.submit_command(
+                            cmd::SPOTIFY_KEY_REJECTED,
+                            item.item_id,
+                            widget_id,
+                        );
+                    } else {
+                        let message = if matches!(err, Error::PlaybackLoadTimeout) {
+                            "Loading timed out. Select another track or try again.".to_string()
+                        } else {
+                            format!("Could not start playback: {err}")
+                        };
+                        let _ = event_sink.submit_command(
+                            cmd::PLAYBACK_LOAD_FAILED,
+                            message,
+                            widget_id,
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -336,7 +374,16 @@ impl PlaybackController {
         }
     }
 
-    fn play(&mut self, items: &Vector<QueueEntry>, position: usize) {
+    fn play(&mut self, items: &Vector<QueueEntry>, position: usize) -> bool {
+        if self.sender.is_none()
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+        {
+            self.pending_local_play = Some(position);
+            return true;
+        }
         let playback_items = items.iter().map(|queued| PlaybackItem {
             item_id: queued.item.id(),
             norm_level: match queued.origin {
@@ -353,17 +400,278 @@ impl PlaybackController {
             position
         };
 
-        self.send(PlayerEvent::Command(PlayerCommand::LoadQueue {
-            items: playback_items_vec,
-            position,
-        }));
+        self.sender.as_ref().is_some_and(|sender| {
+            sender
+                .send(PlayerEvent::Command(PlayerCommand::LoadQueue {
+                    items: playback_items_vec,
+                    position,
+                }))
+                .is_ok()
+        })
+    }
+
+    fn control_soloist(&self, args: &[&str]) {
+        if let Some(soloist) = &self.soloist {
+            let _ = soloist.send(Request::Control(
+                args.iter().map(|arg| (*arg).into()).collect(),
+            ));
+        }
+    }
+
+    fn start_soloist_track(
+        &mut self,
+        data: &mut AppState,
+        entry: QueueEntry,
+        position: Option<Duration>,
+        context: Option<String>,
+    ) -> bool {
+        let id = entry.item.id();
+        let (Some(worker), ItemIdType::Track, Some(uri)) = (&self.soloist, id.id_type, id.to_uri())
+        else {
+            return false;
+        };
+        let volume = (data.playback.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+        if worker
+            .send(Request::Play {
+                uri,
+                context: context.clone(),
+                position_ms: position.map(|pos| pos.as_millis() as u64),
+                volume,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        if !self.soloist_selected && data.playback.state != PlaybackState::Stopped {
+            self.send(PlayerEvent::Command(PlayerCommand::Stop));
+        }
+        self.observe_soloist = true;
+        self.pending_local_play = None;
+        self.soloist_selected = true;
+        self.awaiting_soloist = Some((id, context));
+        self.pending_soloist_volume = Some((volume, Instant::now() + Duration::from_secs(2)));
+        self.soloist_clock = None;
+        self.pending_seek = None;
+        self.restored = false;
+        data.loading_playback(entry.item, entry.origin);
+        true
+    }
+
+    fn update_soloist(&mut self, ctx: &mut EventCtx, data: &mut AppState, state: &Snapshot) {
+        if !self.observe_soloist {
+            return;
+        }
+        data.playback.dj_speaking = state.is_dj_speaking();
+        if data.playback.dj_speaking {
+            self.soloist_selected = true;
+            self.soloist_clock = None;
+            data.playback.state = if state.status == "paused" {
+                PlaybackState::Paused
+            } else {
+                PlaybackState::Playing
+            };
+            return;
+        }
+        if let Some((id, context)) = &self.awaiting_soloist {
+            if !state.matches_play(*id, context.as_deref()) {
+                return;
+            }
+            self.awaiting_soloist = None;
+        }
+        if let Some((id, position, requested)) = self.pending_seek {
+            let age = requested.elapsed();
+            if age < Duration::from_secs(2)
+                && state.is_active
+                && (state.track_id() != Some(id)
+                    || state.position().abs_diff(position) > age + Duration::from_millis(450))
+            {
+                return;
+            }
+            self.pending_seek = None;
+        }
+        if self.ordered_position.is_some() && self.soloist_selected && state.is_active {
+            if let Some(playing) = &data.playback.now_playing {
+                let reported_id = state.track_id();
+                let changed = reported_id.is_some_and(|id| id != playing.item.id());
+                let ended = matches!(state.status.as_str(), "stopped" | "idle");
+                if changed || ended {
+                    let duration = data.playback.duration();
+                    let end_window = Duration::from_secs(3).min(duration / 3);
+                    let near_end = !duration.is_zero()
+                        && duration.saturating_sub(playing.progress) <= end_window;
+                    if data.playback.state == PlaybackState::Playing && near_end {
+                        if let Some(next) = self.next_ordered_position(data).filter(|&index| {
+                            !ended && matches!(state.status.as_str(), "playing" | "buffering")
+                                && data.playback.queue.get(index).map(|entry| entry.item.id()) == reported_id
+                        }) {
+                            // Soloist already started the intended next track.
+                            self.ordered_position = Some(next);
+                        } else {
+                            self.advance_ordered(data);
+                            return;
+                        }
+                    } else if changed && state.status == "buffering" {
+                        return;
+                    } else if changed {
+                        // An early engine change is not the end of our ordered queue.
+                        self.ordered_position = None;
+                    }
+                }
+            }
+        }
+        if !state.is_active || matches!(state.status.as_str(), "stopped" | "idle") {
+            self.soloist_clock = None;
+            if self.soloist_selected && data.playback.state == PlaybackState::Playing {
+                data.save_playback();
+                data.pause_playback();
+                self.restored = true;
+                self.update_media_control_playback(&data.playback);
+            }
+            return;
+        }
+        if !matches!(state.status.as_str(), "playing" | "paused" | "buffering") {
+            self.soloist_clock = None;
+            return;
+        }
+        let Some(id) = state.track_id() else {
+            return;
+        };
+        self.soloist_selected = true;
+        self.restored = false;
+        let selected = data
+            .playback
+            .now_playing
+            .as_ref()
+            .is_some_and(|item| item.item.id() == id);
+        let position = state.position();
+        if !selected || data.playback.state == PlaybackState::Loading {
+            let entry = data
+                .queued_entry(id)
+                .or_else(|| {
+                    data.playback
+                        .now_playing
+                        .as_ref()
+                        .filter(|item| item.item.id() == id)
+                        .map(|item| QueueEntry {
+                            item: item.item.clone(),
+                            origin: item.origin.clone(),
+                        })
+                })
+                .or_else(|| {
+                    state.track(id).map(|track| QueueEntry {
+                        origin: track
+                            .album
+                            .clone()
+                            .map_or(PlaybackOrigin::Home, PlaybackOrigin::Album),
+                        item: Playable::Track(Arc::new(track)),
+                    })
+                });
+            let Some(entry) = entry else {
+                return;
+            };
+            if state.status == "buffering" {
+                self.soloist_clock = None;
+                if !selected {
+                    data.loading_playback(entry.item, entry.origin);
+                    self.update_media_control_metadata(&data.playback);
+                }
+                return;
+            }
+            let position = position.min(state.duration().unwrap_or_else(|| entry.item.duration()));
+            data.start_playback(entry.item, entry.origin, position);
+            self.has_scrobbled = false;
+            self.update_media_control_metadata(&data.playback);
+        } else if state.status == "buffering" {
+            self.soloist_clock = None;
+            return;
+        } else if let Some(item) = &data.playback.now_playing {
+            let duration = state.duration().unwrap_or_else(|| item.item.duration());
+            data.progress_playback(position.min(duration));
+        }
+        data.playback.engine_duration = state.duration().or(data.playback.engine_duration);
+        if state.status == "paused" {
+            self.soloist_clock = None;
+            if data.playback.state != PlaybackState::Paused {
+                data.pause_playback();
+                data.save_playback();
+            }
+        } else {
+            data.resume_playback();
+            self.soloist_clock = Some((Instant::now(), position, state.speed()));
+            if self.progress_timer.is_none() {
+                self.progress_timer = Some(ctx.request_timer(Duration::from_millis(100)));
+            }
+            self.report_scrobble(&data.playback);
+        }
+        self.update_media_control_playback(&data.playback);
     }
 
     fn pause(&mut self) {
+        if self.soloist_selected {
+            self.awaiting_soloist = None;
+            self.soloist_clock = None;
+            self.control_soloist(&["pause"]);
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Pause));
     }
 
+    fn play_ordered_at(&mut self, data: &mut AppState, position: usize) -> bool {
+        let Some(entry) = data.playback.queue.get(position).cloned() else {
+            return false;
+        };
+        if self.start_soloist_track(data, entry, None, None) {
+            self.ordered_position = Some(position);
+            return true;
+        }
+        false
+    }
+
+    fn next_ordered_position(&self, data: &AppState) -> Option<usize> {
+        let position = self.ordered_position?;
+        data.playback
+            .queue
+            .iter()
+            .enumerate()
+            .skip(position + 1)
+            .find(|(_, entry)| !data.common_ctx.is_unplayable(&entry.item))
+            .map(|(index, _)| index)
+    }
+
+    fn advance_ordered(&mut self, data: &mut AppState) {
+        let next = self.next_ordered_position(data);
+        if !next.is_some_and(|index| self.play_ordered_at(data, index)) {
+            // End of the selected list. Stop the engine's autoplay suggestions.
+            self.pause();
+            data.pause_playback();
+            self.restored = true;
+            data.save_playback();
+        }
+    }
+
+    fn skip_next(&mut self, data: &mut AppState) {
+        if self.ordered_position.is_some() {
+            self.advance_ordered(data);
+        } else {
+            self.next();
+        }
+    }
+
+    fn skip_previous(&mut self, data: &mut AppState) {
+        if let Some(position) = self.ordered_position {
+            if position == 0 || !self.play_ordered_at(data, position - 1) {
+                self.seek(Duration::ZERO);
+            }
+        } else {
+            self.previous();
+        }
+    }
+
     fn resume(&mut self) {
+        if self.soloist_selected {
+            self.control_soloist(&["play"]);
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Resume));
     }
 
@@ -371,37 +679,113 @@ impl PlaybackController {
         self.send(PlayerEvent::Command(PlayerCommand::PauseOrResume));
     }
 
-    fn play_restored(&mut self, data: &AppState) -> bool {
+    fn play_restored(&mut self, data: &mut AppState) -> bool {
         let restored = std::mem::take(&mut self.restored);
         if restored {
+            if let Some(playing) = &data.playback.now_playing {
+                let entry = QueueEntry {
+                    item: playing.item.clone(),
+                    origin: playing.origin.clone(),
+                };
+                let progress = if playing.item.duration().saturating_sub(playing.progress)
+                    <= Duration::from_secs(1)
+                {
+                    Duration::ZERO
+                } else {
+                    playing.progress
+                };
+                if self.start_soloist_track(
+                    data,
+                    entry,
+                    (!progress.is_zero()).then_some(progress),
+                    None,
+                ) {
+                    return true;
+                }
+            }
             self.resume_at = data
                 .playback
                 .now_playing
                 .as_ref()
                 .filter(|now_playing| !now_playing.progress.is_zero())
                 .map(|now_playing| (now_playing.item.id(), now_playing.progress));
-            self.play(&data.playback.queue, 0);
+            self.ordered_position = None;
+            let position = data
+                .playback
+                .now_playing
+                .as_ref()
+                .and_then(|playing| {
+                    if matches!(playing.origin, PlaybackOrigin::Library) {
+                        self.set_queue_behavior(QueueBehavior::Sequential);
+                    }
+                    data.playback
+                        .queue
+                        .iter()
+                        .position(|entry| entry.item.id() == playing.item.id())
+                })
+                .unwrap_or_default();
+            self.play(&data.playback.queue, position);
         }
         restored
     }
 
     fn previous(&mut self) {
+        self.pending_seek = None;
+        if self.soloist_selected {
+            self.awaiting_soloist = None;
+            self.control_soloist(&["prev"]);
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Previous));
     }
 
     fn next(&mut self) {
+        self.pending_seek = None;
+        if self.soloist_selected {
+            self.awaiting_soloist = None;
+            self.control_soloist(&["next"]);
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Next));
     }
 
     fn stop(&mut self) {
+        self.pending_local_play = None;
+        self.pending_seek = None;
+        if self.soloist_selected {
+            self.awaiting_soloist = None;
+            self.control_soloist(&["pause"]);
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Stop));
     }
 
     fn seek(&mut self, position: Duration) {
+        if self.soloist_selected {
+            self.control_soloist(&["seek", &position.as_millis().to_string()]);
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::Seek { position }));
     }
 
-    fn seek_relative(&mut self, data: &AppState, forward: bool) {
+    fn seek_to(&mut self, data: &mut AppState, position: Duration) {
+        let Some(playing) = &data.playback.now_playing else {
+            return;
+        };
+        let duration = data.playback.duration();
+        let last_playable = duration.saturating_sub(Duration::from_secs(1).min(duration / 4));
+        let position = position.min(last_playable);
+        if self.soloist_selected && !self.restored {
+            self.pending_seek = Some((playing.item.id(), position, Instant::now()));
+            self.soloist_clock = None;
+        }
+        if !self.restored {
+            self.seek(position);
+        }
+        data.progress_playback(position);
+    }
+
+    fn seek_relative(&mut self, data: &mut AppState, forward: bool) {
         if let Some(now_playing) = &data.playback.now_playing {
             let seek_duration = Duration::from_secs(data.config.seek_duration as u64);
 
@@ -410,24 +794,82 @@ impl PlaybackController {
                 now_playing.progress + seek_duration
             } else {
                 now_playing.progress.saturating_sub(seek_duration)
-            }
-            .min(now_playing.item.duration());
-
-            self.seek(seek_position);
+            };
+            self.seek_to(data, seek_position);
         }
     }
 
     fn set_volume(&mut self, volume: f64) {
+        if self.soloist_selected {
+            let volume = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+            if let Some(worker) = &self.soloist {
+                worker.set_volume(volume);
+                self.pending_soloist_volume =
+                    Some((volume, Instant::now() + Duration::from_secs(2)));
+            }
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::SetVolume { volume }));
     }
 
+    fn sync_soloist_volume(&mut self, data: &mut AppState, state: &Snapshot) {
+        if !self.observe_soloist
+            || !self.soloist_selected
+            || !state.is_active
+            || self.awaiting_soloist.is_some()
+            || data.starting_dj
+            || data.changing_dj_mix
+        {
+            return;
+        }
+        let Some(volume) = state.volume() else {
+            return;
+        };
+        if let Some((expected, deadline)) = self.pending_soloist_volume {
+            if expected != volume && Instant::now() < deadline {
+                return;
+            }
+            self.pending_soloist_volume = None;
+        }
+        let volume = f64::from(volume) / 100.0;
+        if data.playback.volume != volume {
+            self.received_soloist_volume = Some(volume);
+            data.playback.volume = volume;
+        }
+    }
+
     fn add_to_queue(&mut self, item: &PlaybackItem) {
+        if self.soloist_selected {
+            if let Some(uri) = item.item_id.to_uri() {
+                self.control_soloist(&["add-to-queue", &uri]);
+            }
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::AddToQueue {
             item: *item,
         }));
     }
 
     fn set_queue_behavior(&mut self, behavior: QueueBehavior) {
+        if self.soloist_selected {
+            self.control_soloist(&[
+                "shuffle",
+                if behavior == QueueBehavior::Random {
+                    "on"
+                } else {
+                    "off"
+                },
+            ]);
+            self.control_soloist(&[
+                "repeat",
+                match behavior {
+                    QueueBehavior::LoopTrack => "track",
+                    QueueBehavior::LoopAll => "context",
+                    _ => "off",
+                },
+            ]);
+            return;
+        }
         self.send(PlayerEvent::Command(PlayerCommand::SetQueueBehavior {
             behavior: match behavior {
                 QueueBehavior::Sequential => psst_core::player::queue::QueueBehavior::Sequential,
@@ -436,12 +878,6 @@ impl PlaybackController {
                 QueueBehavior::LoopAll => psst_core::player::queue::QueueBehavior::LoopAll,
             },
         }));
-    }
-
-    fn update_lyrics(&mut self, ctx: &mut EventCtx, data: &AppState, now_playing: &NowPlaying) {
-        if matches!(data.nav, Nav::Lyrics) {
-            ctx.submit_command(lyrics::SHOW_LYRICS.with(now_playing.clone()));
-        }
     }
 }
 
@@ -458,8 +894,167 @@ where
         env: &Env,
     ) {
         match event {
+            Event::Command(cmd) if cmd.is(LOCAL_PLAYER_READY) => {
+                let pending = self.pending_local_play.take();
+                match cmd.get_unchecked(LOCAL_PLAYER_READY) {
+                    Ok(sender) => {
+                        self.sender = Some(sender.clone());
+                        self.media_controls =
+                            Self::create_media_controls(sender.clone(), ctx.window())
+                                .map_err(|error| {
+                                    log::warn!("Could not connect media controls: {error:?}")
+                                })
+                                .ok();
+                        self.update_media_control_metadata(&data.playback);
+                        self.update_media_control_playback(&data.playback);
+                        self.send(PlayerEvent::Command(PlayerCommand::SetVolume {
+                            volume: data.playback.volume,
+                        }));
+                        if !self.soloist_selected {
+                            let behavior =
+                                if data.playback.now_playing.as_ref().is_some_and(|track| {
+                                    matches!(track.origin, PlaybackOrigin::Library)
+                                }) {
+                                    QueueBehavior::Sequential
+                                } else {
+                                    data.playback.queue_behavior
+                                };
+                            self.set_queue_behavior(behavior);
+                            if let Some(position) = pending {
+                                self.play(&data.playback.queue, position);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("Could not open local audio output: {error}");
+                        if pending.is_some() {
+                            data.pause_playback();
+                            data.error_alert(format!(
+                                "Не удалось открыть аудиоустройство. {error}"
+                            ));
+                        }
+                    }
+                }
+                ctx.set_handled();
+            }
+            Event::Timer(token) if Some(*token) == self.progress_timer => {
+                self.progress_timer = None;
+                if let Some((start, position, speed)) = self.soloist_clock {
+                    if data.playback.now_playing.is_some() {
+                        let elapsed = position + start.elapsed().mul_f64(speed);
+                        let duration = data.playback.duration();
+                        data.progress_playback(elapsed.min(duration));
+                        self.progress_timer = Some(ctx.request_timer(Duration::from_millis(100)));
+                    }
+                }
+                ctx.set_handled();
+            }
             Event::Command(cmd) if cmd.is(cmd::SET_FOCUS) => {
                 ctx.request_focus();
+            }
+            Event::Command(cmd) if cmd.is(cmd::PLAY_SPOTIFY_DJ) => {
+                if data.starting_dj {
+                    ctx.set_handled();
+                    return;
+                }
+                if self.soloist.is_none() {
+                    self.soloist = soloist::start(ctx.get_external_handle(), ctx.widget_id());
+                }
+                let volume = (data.playback.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+                if self
+                    .soloist
+                    .as_ref()
+                    .is_some_and(|worker| worker.send(Request::PlayDj { volume }).is_ok())
+                {
+                    data.starting_dj = true;
+                    self.pending_soloist_volume =
+                        Some((volume, Instant::now() + Duration::from_secs(2)));
+                    if !self.soloist_selected && data.playback.state != PlaybackState::Stopped {
+                        self.send(PlayerEvent::Command(PlayerCommand::Stop));
+                    }
+                    self.ordered_position = None;
+                    self.awaiting_soloist = None;
+                    self.soloist_clock = None;
+                    self.observe_soloist = true;
+                    self.soloist_selected = true;
+                    self.restored = false;
+                    data.playback.queue.clear();
+                } else {
+                    data.error_alert("Для Spotify DJ нужен привязанный Soloist.");
+                }
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(cmd::CHANGE_SPOTIFY_DJ_MIX) => {
+                if data.spotify_dj_active
+                    && !data.starting_dj
+                    && self
+                        .soloist
+                        .as_ref()
+                        .is_some_and(soloist::Client::next_dj_mix)
+                {
+                    data.changing_dj_mix = true;
+                } else {
+                    data.error_alert("Сначала запустите Spotify DJ.");
+                }
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(soloist::DJ_MIX_FINISHED) => {
+                data.changing_dj_mix = false;
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(soloist::STATE) => {
+                let snapshot = cmd.get_unchecked(soloist::STATE).as_ref();
+                if snapshot.is_some_and(Snapshot::is_dj_active)
+                    && (!self.observe_soloist || self.awaiting_soloist.is_some())
+                {
+                    // A DJ update can arrive while a regular track is loading.
+                    ctx.set_handled();
+                    return;
+                }
+                data.soloist_active = snapshot.is_some_and(|state| state.is_active);
+                data.spotify_dj_active = snapshot.is_some_and(Snapshot::is_dj_active);
+                if let Some(snapshot) = snapshot {
+                    self.sync_soloist_volume(data, snapshot);
+                } else {
+                    self.pending_soloist_volume = None;
+                }
+                if data.spotify_dj_active || snapshot.is_none() {
+                    data.starting_dj = false;
+                }
+                if !data.spotify_dj_active {
+                    data.changing_dj_mix = false;
+                }
+                if let Some(snapshot) = snapshot {
+                    self.update_soloist(ctx, data, snapshot);
+                } else {
+                    data.playback.dj_speaking = false;
+                }
+                ctx.set_handled();
+            }
+            Event::Command(cmd) if cmd.is(soloist::ERROR) => {
+                data.starting_dj = false;
+                if self.observe_soloist {
+                    self.awaiting_soloist = None;
+                    if data.playback.state == PlaybackState::Loading {
+                        data.pause_playback();
+                        self.restored = true;
+                    }
+                    data.error_alert(cmd.get_unchecked(soloist::ERROR));
+                }
+                ctx.set_handled();
+            }
+            Event::Command(cmd)
+                if self.soloist_selected
+                    && (cmd.is(cmd::PLAYBACK_LOADING)
+                        || cmd.is(cmd::PLAYBACK_PLAYING)
+                        || cmd.is(cmd::PLAYBACK_PROGRESS)
+                        || cmd.is(cmd::PLAYBACK_PAUSING)
+                        || cmd.is(cmd::PLAYBACK_RESUMING)
+                        || cmd.is(cmd::PLAYBACK_BLOCKED)
+                        || cmd.is(cmd::PLAYBACK_STOPPED)
+                        || cmd.is(cmd::SPOTIFY_KEY_REJECTED)) =>
+            {
+                ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::PLAYBACK_LOADING) => {
                 let item = cmd.get_unchecked(cmd::PLAYBACK_LOADING);
@@ -495,9 +1090,6 @@ where
                     data.start_playback(queued.item, queued.origin, progress);
                     self.update_media_control_playback(&data.playback);
                     self.update_media_control_metadata(&data.playback);
-                    if let Some(now_playing) = &data.playback.now_playing {
-                        self.update_lyrics(ctx, data, now_playing);
-                    }
                 } else {
                     log::warn!("played item not found in playback queue");
                 }
@@ -513,6 +1105,7 @@ where
             }
             Event::Command(cmd) if cmd.is(cmd::PLAYBACK_PAUSING) => {
                 data.pause_playback();
+                data.save_playback();
                 self.update_media_control_playback(&data.playback);
                 ctx.set_handled();
             }
@@ -529,6 +1122,19 @@ where
                 data.error_alert(cmd.get_unchecked(cmd::PLAYBACK_LOAD_FAILED));
                 ctx.set_handled();
             }
+            Event::Command(cmd) if cmd.is(cmd::SPOTIFY_KEY_REJECTED) => {
+                let id = cmd.get_unchecked(cmd::SPOTIFY_KEY_REJECTED);
+                if self.soloist.is_none() {
+                    self.soloist = soloist::start(ctx.get_external_handle(), ctx.widget_id());
+                }
+                if !data
+                    .queued_entry(*id)
+                    .is_some_and(|entry| self.start_soloist_track(data, entry, None, None))
+                {
+                    data.error_alert("Spotify refused the audio key. Configure Spotify Soloist to play this track.");
+                }
+                ctx.set_handled();
+            }
             Event::Command(cmd) if cmd.is(cmd::PLAYBACK_UNPLAYABLE) => {
                 let item_id = *cmd.get_unchecked(cmd::PLAYBACK_UNPLAYABLE);
                 if item_id.id_type == ItemIdType::Track {
@@ -538,6 +1144,7 @@ where
             }
             Event::Command(cmd) if cmd.is(cmd::PLAYBACK_STOPPED) => {
                 self.restored = false;
+                data.save_playback();
                 data.stop_playback();
                 self.update_media_control_playback(&data.playback);
                 ctx.set_handled();
@@ -555,16 +1162,122 @@ where
             }
             Event::Command(cmd) if cmd.is(cmd::PLAY_TRACKS) => {
                 let payload = cmd.get_unchecked(cmd::PLAY_TRACKS);
-                data.playback.queue = payload
-                    .items
-                    .iter()
-                    .map(|item| QueueEntry {
-                        origin: payload.origin.to_owned(),
-                        item: item.to_owned(),
-                    })
-                    .collect();
+                let Some(item) = payload.items.get(payload.position) else {
+                    ctx.set_handled();
+                    return;
+                };
+                let leaving_dj = data.spotify_dj_active || data.starting_dj;
+                data.spotify_dj_active = false;
+                data.starting_dj = false;
+                data.changing_dj_mix = false;
+                data.playback.dj_speaking = false;
+                let same_track = !leaving_dj
+                    && data.playback.state != PlaybackState::Stopped
+                    && data
+                        .playback
+                        .now_playing
+                        .as_ref()
+                        .is_some_and(|playing| playing.item.id() == item.id());
+                let ordered = matches!(payload.origin, PlaybackOrigin::Library | PlaybackOrigin::ArtistTracks(_));
+                let select_ordered_context =
+                    ordered
+                    && (self.ordered_position.is_none()
+                        || self.restored
+                        || data.playback.now_playing.as_ref().is_some_and(|playing| {
+                            playing.origin.to_nav() != payload.origin.to_nav()
+                        }));
+                if !same_track || select_ordered_context {
+                    data.playback.queue = payload
+                        .items
+                        .iter()
+                        .map(|item| QueueEntry {
+                            origin: payload.origin.to_owned(),
+                            item: item.to_owned(),
+                        })
+                        .collect();
+                }
+                if same_track {
+                    if select_ordered_context && (self.soloist_selected || self.restored) {
+                        if let Some(playing) = &mut data.playback.now_playing {
+                            playing.origin = payload.origin.clone();
+                        }
+                        self.ordered_position = Some(payload.position);
+                    }
+                    match data.playback.state {
+                        PlaybackState::Playing => self.pause(),
+                        PlaybackState::Paused => {
+                            if !self.play_restored(data) {
+                                self.resume();
+                            }
+                        }
+                        PlaybackState::Loading | PlaybackState::Stopped => {}
+                    }
+                    ctx.set_handled();
+                    return;
+                }
+                self.ordered_position = None;
+                for item in payload.items.iter().skip(payload.position).take(3) {
+                    if let Some(album) = item.track().and_then(|track| track.album.as_ref()) {
+                        for size in [56.0, 120.0] {
+                            if let Some(cover) = album.image(size, size) {
+                                ctx.submit_command(
+                                    remote_image::PREFETCH_DATA
+                                        .with(cover.url.clone())
+                                        .to(Target::Global),
+                                );
+                            }
+                        }
+                    }
+                }
 
-                self.play(&data.playback.queue, payload.position);
+                if self.soloist.is_none() {
+                    self.soloist = soloist::start(ctx.get_external_handle(), ctx.widget_id());
+                }
+                let context = if payload.position == 0 && payload.items.len() > 1 {
+                    match &payload.origin {
+                        PlaybackOrigin::Album(album) => Some(format!("spotify:album:{}", album.id)),
+                        PlaybackOrigin::Playlist(playlist) => {
+                            Some(format!("spotify:playlist:{}", playlist.id))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if data
+                    .playback
+                    .queue
+                    .get(payload.position)
+                    .cloned()
+                    .is_some_and(|entry| self.start_soloist_track(data, entry, None, context))
+                {
+                    if ordered {
+                        self.ordered_position = Some(payload.position);
+                    }
+                    ctx.set_handled();
+                    return;
+                }
+                self.observe_soloist = false;
+                self.awaiting_soloist = None;
+                self.soloist_clock = None;
+                if std::mem::take(&mut self.soloist_selected) {
+                    if let Some(worker) = &self.soloist {
+                        let _ = worker.send(Request::Disable);
+                    }
+                }
+                let behavior = if ordered {
+                    QueueBehavior::Sequential
+                } else {
+                    data.playback.queue_behavior
+                };
+                self.set_queue_behavior(behavior);
+                if self.play(&data.playback.queue, payload.position) {
+                    if let Some(entry) = data.playback.queue.get(payload.position).cloned() {
+                        data.loading_playback(entry.item, entry.origin);
+                    }
+                } else {
+                    data.error_alert("Не удалось запустить плеер. Перезапустите SpotiShit и проверьте устройство вывода звука.");
+                }
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::PLAY_PAUSE) => {
@@ -578,14 +1291,15 @@ where
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::PLAY_PREVIOUS) => {
-                self.previous();
+                self.skip_previous(data);
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::PLAY_NEXT) => {
-                self.next();
+                self.skip_next(data);
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::PLAY_STOP) => {
+                self.ordered_position = None;
                 self.stop();
                 ctx.set_handled();
             }
@@ -604,30 +1318,34 @@ where
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::PLAY_SEEK) => {
-                if let Some(now_playing) = &data.playback.now_playing {
-                    let fraction = cmd.get_unchecked(cmd::PLAY_SEEK);
-                    let position = Duration::from_secs_f64(
-                        now_playing.item.duration().as_secs_f64() * fraction,
-                    );
-                    self.seek(position);
-                }
+                let fraction = *cmd.get_unchecked(cmd::PLAY_SEEK);
+                let position = data.playback.duration().mul_f64(fraction);
+                self.seek_to(data, position);
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::SKIP_TO_POSITION) => {
                 let location = cmd.get_unchecked(cmd::SKIP_TO_POSITION);
-                self.seek(Duration::from_millis(*location));
+                self.seek_to(data, Duration::from_millis(*location));
                 ctx.set_handled();
             }
             // Keyboard shortcuts.
             Event::KeyDown(key) if key.code == Code::Space => {
-                if !self.play_restored(data) {
+                if self.play_restored(data) {
+                    // A stopped Connect session needs the track to be started again.
+                } else if self.soloist_selected {
+                    if data.playback.state == PlaybackState::Playing {
+                        self.pause();
+                    } else {
+                        self.resume();
+                    }
+                } else {
                     self.pause_or_resume();
                 }
                 ctx.set_handled();
             }
             Event::KeyDown(key) if key.code == Code::ArrowRight => {
                 if key.mods.shift() {
-                    self.next();
+                    self.skip_next(data);
                 } else {
                     self.seek_relative(data, true);
                 }
@@ -635,7 +1353,7 @@ where
             }
             Event::KeyDown(key) if key.code == Code::ArrowLeft => {
                 if key.mods.shift() {
-                    self.previous();
+                    self.skip_previous(data);
                 } else {
                     self.seek_relative(data, false);
                 }
@@ -662,12 +1380,12 @@ where
         env: &Env,
     ) {
         if let LifeCycle::WidgetAdded = event {
+            self.soloist = soloist::start(ctx.get_external_handle(), ctx.widget_id());
             self.open_audio_output_and_start_threads(
                 data.session.clone(),
                 data.config.playback(),
                 ctx.get_external_handle(),
                 ctx.widget_id(),
-                ctx.window(),
             );
 
             // Initialize values loaded from the config.
@@ -675,7 +1393,13 @@ where
             self.set_queue_behavior(data.playback.queue_behavior);
 
             if let Some(track_id) = data.config.last_track {
-                ctx.submit_command(cmd::RESTORE_LAST_TRACK.with(track_id));
+                if let Some(saved) = &data.config.last_track_details {
+                    if let Some(track) = saved.restore(track_id) {
+                        ctx.submit_command(cmd::PLAYBACK_RESTORED.with(Playable::Track(track)));
+                    }
+                } else {
+                    ctx.submit_command(cmd::RESTORE_LAST_TRACK.with(track_id));
+                }
             } else if let Some(episode) = data.config.last_episode.clone() {
                 let item = Playable::Episode(Arc::new(episode.into()));
                 ctx.submit_command(cmd::PLAYBACK_RESTORED.with(item));
@@ -699,7 +1423,10 @@ where
         data: &AppState,
         env: &Env,
     ) {
-        if !old_data.playback.volume.same(&data.playback.volume) {
+        let received_volume = self.received_soloist_volume.take();
+        if !old_data.playback.volume.same(&data.playback.volume)
+            && received_volume != Some(data.playback.volume)
+        {
             self.set_volume(data.playback.volume);
         }
 

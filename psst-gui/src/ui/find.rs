@@ -117,7 +117,7 @@ pub fn finder_widget(selector: Selector<Find>, label: &'static str) -> impl Widg
         .expand_width()
         .lens(Finder::query);
 
-    let not_found = Label::new("Not Found")
+    let not_found = Label::new("Не найдено")
         .with_text_size(theme::TEXT_SIZE_SMALL)
         .with_text_color(theme::PLACEHOLDER_COLOR);
 

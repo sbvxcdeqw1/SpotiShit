@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Display,
     io::{self, Read},
     path::PathBuf,
@@ -18,6 +18,7 @@ use itertools::Itertools;
 use log::info;
 use parking_lot::Mutex;
 use psst_core::{
+    metadata::{canvas_request, canvas_video_url},
     oauth::{self, WebApiToken},
     session::{
         client_token::{ClientTokenProvider, ClientTokenProviderHandle},
@@ -39,9 +40,9 @@ use crate::{
     cmd,
     data::{
         self, utils::sanitize_html_string, Album, AlbumLink, AlbumType, Artist, ArtistAlbums,
-        ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, Cached, DatePrecision, Episode, Image,
-        MixedView, Nav, Page, Playlist, PublicUser, SearchResults, SearchTopic, Show, ShowLink,
-        SongRadio, SpotifyUrl, Track, TrackId, TrackLines, UserProfile,
+        ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, ArtistTracks, Cached, DatePrecision,
+        Episode, Image, MixedView, Nav, Page, Playlist, PublicUser, SearchResults, SearchTopic,
+        Show, ShowLink, SongRadio, SpotifyUrl, Track, TrackId, TrackLines, UserProfile,
     },
     error::Error,
     ui::credits::TrackCredits,
@@ -138,11 +139,10 @@ impl WebApi {
     /// the Login5 access token from the core session plus a protobuf client
     /// token — the same credentials the web player and `Cdn` use.
     fn partner_token(&self) -> Result<(String, String), Error> {
-        let session = self
-            .session
-            .lock()
-            .clone()
-            .ok_or_else(|| Error::WebApiError("No active session for api-partner".to_string()))?;
+        let session =
+            self.session.lock().clone().ok_or_else(|| {
+                Error::WebApiError("No active session for api-partner".to_string())
+            })?;
         let access_token = self
             .login5
             .get_access_token(&session)
@@ -216,9 +216,9 @@ impl WebApi {
             if let Some(client_token) = client_token {
                 req = req.header("client-token", client_token);
             }
-            headers.iter().fold(
-                req, |current_req, (k, v)| current_req.header(k, v)
-            )
+            headers
+                .iter()
+                .fold(req, |current_req, (k, v)| current_req.header(k, v))
         }
 
         let token = token.as_deref();
@@ -231,13 +231,22 @@ impl WebApi {
             Method::Post => configure_request(self.agent.post(&url), token, ct, headers)
                 .send_json(request.get_body())
                 .map_err(|err| Error::WebApiError(err.to_string())),
-            Method::Put => configure_request(self.agent.put(&url), token, ct, headers)
-                .send_json(request.get_body())
-                .map_err(|err| Error::WebApiError(err.to_string())),
-            Method::Delete => configure_request(self.agent.delete(&url), token, ct, headers)
-                .force_send_body()
-                .send_json(request.get_body())
-                .map_err(|err| Error::WebApiError(err.to_string())),
+            Method::Put => {
+                let req = configure_request(self.agent.put(&url), token, ct, headers);
+                match request.get_body() {
+                    Some(body) => req.send_json(body),
+                    None => req.send_empty(),
+                }
+                .map_err(Error::from)
+            }
+            Method::Delete => {
+                let req = configure_request(self.agent.delete(&url), token, ct, headers);
+                match request.get_body() {
+                    Some(body) => req.force_send_body().send_json(body),
+                    None => req.call(),
+                }
+                .map_err(Error::from)
+            }
         }
     }
 
@@ -264,6 +273,27 @@ impl WebApi {
                 }
             }
             if !status.is_success() {
+                if status == StatusCode::FORBIDDEN {
+                    let mut body = Vec::new();
+                    if response
+                        .into_body()
+                        .into_reader()
+                        .take(4096)
+                        .read_to_end(&mut body)
+                        .is_ok()
+                        && serde_json::from_slice::<serde_json::Value>(&body)
+                            .ok()
+                            .is_some_and(|json| {
+                                json["error"]["message"].as_str().is_some_and(|message| {
+                                    message.trim_end_matches('.').eq_ignore_ascii_case(
+                                        "Spotify is unavailable in this country",
+                                    )
+                                })
+                            })
+                    {
+                        return Err(Error::SpotifyUnavailableInRegion);
+                    }
+                }
                 return Err(Error::WebApiStatus(status.as_u16()));
             }
             return Ok(response);
@@ -682,14 +712,14 @@ impl WebApi {
                                 public: None,
                             });
                         }
-                        DataTypename::Artist => artist.push_back(Artist {
-                            id: id.into(),
-                            name: Arc::from(
-                                item.content.data.profile.as_ref().unwrap().name.clone(),
-                            ),
-                            images: item.content.data.visuals.as_ref().map_or_else(
-                                Vector::new,
-                                |images| {
+                        DataTypename::Artist => artist.push_back(Artist::new(
+                            id.into(),
+                            Arc::from(item.content.data.profile.as_ref().unwrap().name.clone()),
+                            item.content
+                                .data
+                                .visuals
+                                .as_ref()
+                                .map_or_else(Vector::new, |images| {
                                     images
                                         .avatar_image
                                         .sources
@@ -700,9 +730,8 @@ impl WebApi {
                                             height: None,
                                         })
                                         .collect()
-                                },
-                            ),
-                        }),
+                                }),
+                        )),
                         DataTypename::Album => album.push_back(Arc::new(Album {
                             id: id.into(),
                             name: Arc::from(item.content.data.name.clone().unwrap()),
@@ -727,16 +756,18 @@ impl WebApi {
                                     artists
                                         .items
                                         .iter()
-                                        .map(|artist| ArtistLink {
-                                            id: Arc::from(
-                                                artist
-                                                    .uri
-                                                    .split(':')
-                                                    .next_back()
-                                                    .unwrap_or("")
-                                                    .to_string(),
-                                            ),
-                                            name: Arc::from(artist.profile.name.clone()),
+                                        .map(|artist| {
+                                            ArtistLink::new(
+                                                Arc::from(
+                                                    artist
+                                                        .uri
+                                                        .split(':')
+                                                        .next_back()
+                                                        .unwrap_or("")
+                                                        .to_string(),
+                                                ),
+                                                Arc::from(artist.profile.name.clone()),
+                                            )
                                         })
                                         .collect()
                                 },
@@ -951,10 +982,7 @@ impl ReleaseArtists {
     fn to_links(&self) -> Vector<ArtistLink> {
         self.items
             .iter()
-            .map(|artist| ArtistLink {
-                id: uri_id(&artist.uri),
-                name: artist.profile.name.clone(),
-            })
+            .map(|artist| ArtistLink::new(uri_id(&artist.uri), artist.profile.name.clone()))
             .collect()
     }
 }
@@ -962,6 +990,24 @@ impl ReleaseArtists {
 /// The bare ID at the end of a `spotify:kind:id` URI.
 fn uri_id(uri: &str) -> Arc<str> {
     uri.rsplit(':').next().unwrap_or_default().into()
+}
+
+fn spotify_visual_url(value: &str) -> Option<Arc<str>> {
+    let url = url::Url::parse(value).ok()?;
+    let host = url.host_str()?;
+    let spotify_host = ["spotify.com", "spotifycdn.com", "scdn.co"]
+        .iter()
+        .any(|domain| {
+            host == *domain
+                || host
+                    .strip_suffix(*domain)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        });
+    (url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && spotify_host)
+        .then(|| Arc::from(url.as_str()))
 }
 
 #[derive(Deserialize)]
@@ -1075,6 +1121,110 @@ impl WebApi {
         })
     }
 
+    pub fn get_artist_tracks(
+        &self,
+        artist: ArtistLink,
+        albums: Option<ArtistAlbums>,
+    ) -> Result<ArtistTracks, Error> {
+        let albums = match albums {
+            Some(albums) => albums,
+            None => self.get_artist_albums(&artist.id)?,
+        };
+        let mut seen_releases = HashSet::new();
+        let releases: Vec<_> = albums
+            .albums
+            .iter()
+            .chain(&albums.singles)
+            .chain(&albums.compilations)
+            .chain(&albums.appears_on)
+            .filter(|album| seen_releases.insert(album.id.clone()))
+            .collect();
+
+        let results = thread::scope(|scope| {
+            let workers: Vec<_> = releases
+                .chunks(releases.len().div_ceil(4).max(1))
+                .map(|chunk| {
+                    scope.spawn(|| {
+                        chunk
+                            .iter()
+                            .map(|album| self.artist_release_tracks(album, &artist.id))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().expect("artist release loader panicked"))
+                .collect::<Vec<_>>()
+        });
+
+        let mut seen_tracks = HashSet::new();
+        let mut tracks = Vector::new();
+        let mut first_error = None;
+        let mut failed_releases = 0;
+        for result in results {
+            match result {
+                Ok(release_tracks) => tracks.extend(
+                    release_tracks
+                        .into_iter()
+                        .filter(|track| seen_tracks.insert(track.id)),
+                ),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    failed_releases += 1;
+                }
+            }
+        }
+        if tracks.is_empty() {
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+        }
+        Ok(ArtistTracks {
+            artist,
+            tracks,
+            failed_releases,
+        })
+    }
+
+    fn artist_release_tracks(
+        &self,
+        album: &Album,
+        artist_id: &str,
+    ) -> Result<Vector<Arc<Track>>, Error> {
+        let album_link = album.link();
+        let mut tracks = Vector::new();
+        let mut offset = 0;
+        loop {
+            let request =
+                RequestBuilder::new(format!("v1/albums/{}/tracks", album.id), Method::Get, None)
+                    .query("market", "from_token")
+                    .query("limit", 50)
+                    .query("offset", offset);
+            let page: Page<Arc<Track>> = self.load(&request)?;
+            for mut track in page.items {
+                if track
+                    .artists
+                    .iter()
+                    .any(|artist| artist.id.as_ref() == artist_id)
+                {
+                    Arc::make_mut(&mut track).album = Some(album_link.clone());
+                    tracks.push_back(track);
+                }
+            }
+            let next_offset = page.offset.saturating_add(page.limit);
+            if next_offset >= page.total {
+                return Ok(tracks);
+            }
+            if next_offset <= offset {
+                return Err(Error::WebApiError(
+                    "Список треков релиза загрузился не полностью".into(),
+                ));
+            }
+            offset = next_offset;
+        }
+    }
+
     /// Fetch one discography section, paging until `totalCount` is exhausted.
     /// `select` picks the section out of the response, `default_type` fills in
     /// releases that omit their `type`, and `order` sends `DATE_DESC` (which the
@@ -1157,6 +1307,12 @@ impl WebApi {
             stats: Option<Stats>,
             visuals: Option<Visuals>,
             related_content: Option<RelatedContent>,
+            #[serde(
+                rename = "discography",
+                default,
+                deserialize_with = "artist_top_tracks"
+            )]
+            top_tracks: Vector<Arc<Track>>,
         }
         #[derive(Clone, Data, Default, Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -1228,7 +1384,7 @@ impl WebApi {
             },
             "operationName": "queryArtistOverview",
             "variables": {
-                "locale": "",
+                "locale": "ru",
                 "uri": format!("spotify:artist:{id}"),
             },
         });
@@ -1276,14 +1432,16 @@ impl WebApi {
                 .map(|content| content.related_artists.items)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|artist| Artist {
-                    id: artist.id,
-                    name: artist.profile.name,
-                    images: artist
-                        .visuals
-                        .and_then(|visuals| visuals.avatar_image)
-                        .map(|image| image.sources)
-                        .unwrap_or_default(),
+                .map(|artist| {
+                    Artist::new(
+                        artist.id,
+                        artist.profile.name,
+                        artist
+                            .visuals
+                            .and_then(|visuals| visuals.avatar_image)
+                            .map(|image| image.sources)
+                            .unwrap_or_default(),
+                    )
                 })
                 .collect();
 
@@ -1298,6 +1456,7 @@ impl WebApi {
                     bio,
                     artist_links,
                 },
+                top_tracks: union.top_tracks,
                 related,
             }
         }))
@@ -1349,6 +1508,32 @@ impl WebApi {
         self.load(request)
     }
 
+    pub fn get_canvas_preview(&self, track: TrackId) -> Result<Option<Arc<str>>, Error> {
+        let track_uri = format!("spotify:track:{}", track.0.to_base62());
+        let (token, client_token) = self.partner_token()?;
+        let request =
+            canvas_request(&track_uri).map_err(|error| Error::WebApiError(error.to_string()))?;
+        let response = self
+            .agent
+            .post("https://spclient.wg.spotify.com/canvaz-cache/v0/canvases")
+            .header("Authorization", &format!("Bearer {token}"))
+            .header("client-token", &client_token)
+            .header("Content-Type", "application/protobuf")
+            .header("Accept", "application/protobuf")
+            .send(request.as_slice())?;
+        if !response.status().is_success() {
+            return Err(Error::WebApiStatus(response.status().as_u16()));
+        }
+        let response = response
+            .into_body()
+            .with_config()
+            .limit(64 * 1024)
+            .read_to_vec()?;
+        let canvas = canvas_video_url(&response, &track_uri)
+            .map_err(|error| Error::WebApiError(error.to_string()))?;
+        Ok(canvas.as_deref().and_then(spotify_visual_url))
+    }
+
     pub fn get_track_credits(&self, track_id: &str) -> Result<TrackCredits, Error> {
         let request = &RequestBuilder::new(
             format!("track-credits-view/v0/experimental/{track_id}/credits"),
@@ -1372,8 +1557,6 @@ impl WebApi {
         #[serde(rename_all = "camelCase")]
         pub struct Lyrics {
             pub lines: Vector<TrackLines>,
-            pub provider: String,
-            pub provider_lyrics_id: String,
         }
 
         let request = &RequestBuilder::new(
@@ -1390,6 +1573,72 @@ impl WebApi {
 
         let lyrics: Cached<Root> = self.load_cached(request, "lyrics", &track_id)?;
         Ok(lyrics.data.lyrics.lines)
+    }
+
+    pub fn search_fallback_lyrics(&self, track: &Track) -> Result<Option<(String, bool)>, Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Match {
+            track_name: String,
+            artist_name: String,
+            album_name: String,
+            duration: f64,
+            synced_lyrics: Option<String>,
+            plain_lyrics: Option<String>,
+        }
+
+        let Some(artist) = track.artists.front().map(|artist| artist.name.as_ref()) else {
+            return Ok(None);
+        };
+        let mut url = url::Url::parse("https://lrclib.net/api/search").expect("valid LRCLIB URL");
+        url.query_pairs_mut()
+            .append_pair("track_name", &track.name)
+            .append_pair("artist_name", artist);
+        let mut response = Self::with_retry(|| {
+            self.agent
+                .get(url.as_str())
+                .header(
+                    "User-Agent",
+                    concat!("Psst-Fast/", env!("CARGO_PKG_VERSION")),
+                )
+                .call()
+                .map_err(Error::from)
+        })?;
+        let matches: Vec<Match> = response
+            .body_mut()
+            .with_config()
+            .limit(512 * 1024)
+            .read_json()?;
+        let normalized = |name: &str| name.trim().to_lowercase();
+        let (title, artist) = (normalized(&track.name), normalized(artist));
+        let album = track.album.as_ref().map(|album| normalized(&album.name));
+        let duration = track.duration.as_secs_f64();
+        Ok(matches
+            .into_iter()
+            .filter(|entry| {
+                normalized(&entry.track_name) == title && normalized(&entry.artist_name) == artist
+            })
+            .filter_map(|entry| {
+                let same_album = album
+                    .as_ref()
+                    .is_some_and(|name| normalized(&entry.album_name) == *name);
+                let same_duration = (entry.duration - duration).abs() <= 3.0;
+                let synced = entry.synced_lyrics.filter(|text| !text.trim().is_empty());
+                if same_duration {
+                    if let Some(text) = synced {
+                        return Some(((true, same_album), (text, true)));
+                    }
+                }
+                if same_album || same_duration {
+                    return entry
+                        .plain_lyrics
+                        .filter(|text| !text.trim().is_empty())
+                        .map(|text| ((false, same_album), (text, false)));
+                }
+                None
+            })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, lyric)| lyric))
     }
 }
 
@@ -1460,15 +1709,17 @@ impl WebApi {
 
     // https://developer.spotify.com/documentation/web-api/reference/save-to-library/
     pub fn save_track(&self, id: &str) -> Result<(), Error> {
-        // Spotify's /v1/me/tracks takes the base62 ids as a query param, not a
-        // uris body.
-        let request = &RequestBuilder::new("v1/me/tracks", Method::Put, None).query("ids", id);
+        let uri = urlencoding::encode(id);
+        let request = &RequestBuilder::new("v1/me/library", Method::Put, None)
+            .query("uris", format!("spotify%3Atrack%3A{uri}"));
         self.send_empty_json(request)
     }
 
     // https://developer.spotify.com/documentation/web-api/reference/remove-from-library/
     pub fn unsave_track(&self, id: &str) -> Result<(), Error> {
-        let request = &RequestBuilder::new("v1/me/tracks", Method::Delete, None).query("ids", id);
+        let uri = urlencoding::encode(id);
+        let request = &RequestBuilder::new("v1/me/library", Method::Delete, None)
+            .query("uris", format!("spotify%3Atrack%3A{uri}"));
         self.send_empty_json(request)
     }
 
@@ -1491,10 +1742,8 @@ impl WebApi {
 impl WebApi {
     /// Country (from the session) and IANA time zone for the home sections.
     fn get_user_info(&self) -> (String, String) {
-        let country = self
-            .session
-            .lock()
-            .as_ref()
+        let session = self.session.lock().clone();
+        let country = session
             .and_then(|session| session.connected().ok()?.get_country_code())
             .unwrap_or_else(|| "US".to_string());
         let time_zone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string());
@@ -1655,6 +1904,7 @@ struct PartnerTrack {
     uri: String,
     #[serde(default)]
     name: Arc<str>,
+    #[serde(alias = "duration")]
     track_duration: Option<PartnerDuration>,
     album_of_track: Option<PartnerAlbum>,
     #[serde(default)]
@@ -1665,6 +1915,45 @@ struct PartnerTrack {
     track_number: usize,
     playability: Option<PartnerPlayability>,
     content_rating: Option<PartnerContentRating>,
+}
+
+fn artist_top_tracks<'de, D>(deserializer: D) -> Result<Vector<Arc<Track>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Discography {
+        top_tracks: Option<TopTracks>,
+    }
+
+    #[derive(Deserialize)]
+    struct TopTracks {
+        #[serde(default)]
+        items: Vec<TopTrack>,
+    }
+
+    #[derive(Deserialize)]
+    struct TopTrack {
+        track: Option<serde_json::Value>,
+    }
+
+    let tracks = Option::<Discography>::deserialize(deserializer)?
+        .and_then(|discography| discography.top_tracks)
+        .map_or_else(Vec::new, |tracks| tracks.items);
+    Ok(tracks
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<PartnerTrack>(item.track?).ok())
+        .filter(|track| {
+            track
+                .playability
+                .as_ref()
+                .is_none_or(|status| status.playable)
+        })
+        .enumerate()
+        .filter_map(|(position, track)| track.to_track(position))
+        .map(Arc::new)
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -1837,7 +2126,9 @@ impl WebApi {
     pub fn get_playlist(&self, id: &str) -> Result<Playlist, Error> {
         let request = &RequestBuilder::new(format!("v1/playlists/{id}"), Method::Get, None);
         match self.load(request) {
-            Err(Error::WebApiStatus(403 | 404)) => Ok(self.fetch_playlist(id, 0, 1)?.to_playlist()),
+            Err(Error::WebApiStatus(403 | 404) | Error::SpotifyUnavailableInRegion) => {
+                Ok(self.fetch_playlist(id, 0, 1)?.to_playlist())
+            }
             result => result,
         }
     }
@@ -1867,7 +2158,9 @@ impl WebApi {
             .query("additional_types", "track");
 
         let result: Vector<PlaylistItem> = match self.load_all_pages(request) {
-            Err(Error::WebApiStatus(403 | 404)) => return self.fetch_playlist_tracks(id),
+            Err(Error::WebApiStatus(403 | 404) | Error::SpotifyUnavailableInRegion) => {
+                return self.fetch_playlist_tracks(id);
+            }
             result => result?,
         };
 
@@ -1948,6 +2241,7 @@ impl WebApi {
             .query("q", encoded_query)
             .query("type", &type_query_param)
             .query("limit", limit.to_string())
+            .query("locale", "ru_RU")
             .query("market", "from_token");
 
         let result: ApiSearchResults = self.load(request)?;
@@ -2060,26 +2354,19 @@ impl WebApi {
             return Ok(disk_cached_image);
         }
 
-        // Split the URI into its components
-        let uri_clone = uri.clone();
-        let parsed = url::Url::parse(&uri_clone).unwrap();
+        let parsed = url::Url::parse(&uri)
+            .map_err(|err| Error::WebApiError(format!("Invalid cover URL: {err}")))?;
 
-        let protocol = parsed.scheme();
-        let base_uri = parsed.host_str().unwrap();
-        let path = parsed.path().trim_start_matches('/');
-
-        let mut queries = std::collections::HashMap::new();
-        for (k, v) in parsed.query_pairs() {
-            queries.insert(k.to_string(), v.to_string());
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(Error::WebApiError("Invalid cover URL".into()));
         }
-
-        let request = RequestBuilder::new(path, Method::Get, None)
-            .set_protocol(protocol)
-            .set_base_uri(base_uri);
-
-        let response = Self::with_retry(|| self.request(&request))?;
-        let mut body = Vec::new();
-        response.into_body().into_reader().read_to_end(&mut body)?;
+        let response =
+            Self::with_retry(|| self.agent.get(parsed.as_str()).call().map_err(Error::from))?;
+        let body = response
+            .into_body()
+            .with_config()
+            .limit(8 * 1024 * 1024)
+            .read_to_vec()?;
 
         let format = match infer::get(body.as_slice()) {
             Some(kind) if kind.mime_type() == "image/jpeg" => Some(ImageFormat::Jpeg),
@@ -2088,14 +2375,12 @@ impl WebApi {
             _ => None,
         };
 
-        // Save raw image data to disk cache
-        self.cache.save_image_to_disk(&uri, &body);
-
         let image = if let Some(format) = format {
             image::load_from_memory_with_format(&body, format)?
         } else {
             image::load_from_memory(&body)?
         };
+        self.cache.save_image_to_disk(&uri, &body);
         let image_buf = ImageBuf::from_dynamic_image(image);
         self.cache.set_image(uri, image_buf.clone());
         Ok(image_buf)
@@ -2157,7 +2442,7 @@ impl RequestBuilder {
             base_uri: "api.spotify.com".to_string(),
             path: path.to_string(),
             queries: HashMap::new(),
-            headers: HashMap::new(),
+            headers: HashMap::from([("Accept-Language".into(), "ru-RU,ru;q=0.9,en;q=0.7".into())]),
             method,
             body,
             partner_auth: false,
@@ -2181,10 +2466,6 @@ impl RequestBuilder {
         self
     }
 
-    fn set_protocol(mut self, protocol: impl Display) -> Self {
-        self.protocol = protocol.to_string();
-        self
-    }
     fn get_headers(&self) -> &HashMap<String, String> {
         &self.headers
     }

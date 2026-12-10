@@ -5,17 +5,30 @@ use druid_enums::Matcher;
 use psst_core::item_id::ItemId;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    AlbumLink, Episode, Library, Nav, PlaylistLink, ShowLink, Track, TrackId,
-};
+use super::{AlbumLink, ArtistLink, Episode, Library, Nav, PlaylistLink, ShowLink, Track, TrackId};
 
 #[derive(Clone, Data, Lens)]
 pub struct Playback {
     pub state: PlaybackState,
+    pub dj_speaking: bool,
     pub now_playing: Option<NowPlaying>,
+    pub engine_duration: Option<Duration>,
+    pub seek_preview: Option<Duration>,
     pub queue_behavior: QueueBehavior,
     pub queue: Vector<QueueEntry>,
     pub volume: f64,
+}
+
+impl Playback {
+    pub fn duration(&self) -> Duration {
+        self.engine_duration
+            .or_else(|| {
+                self.now_playing
+                    .as_ref()
+                    .map(|playing| playing.item.duration())
+            })
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, Data, Lens)]
@@ -100,16 +113,35 @@ pub struct NowPlaying {
 }
 
 impl NowPlaying {
+    fn track_album(&self) -> Option<&AlbumLink> {
+        self.item.track()?.album.as_ref().or(match &self.origin {
+            PlaybackOrigin::Album(album) => Some(album),
+            _ => None,
+        })
+    }
+
+    pub fn cover_destination(&self) -> Option<Nav> {
+        match &self.item {
+            Playable::Track(_) => self
+                .track_album()
+                .map(|album| Nav::AlbumDetail(album.clone(), None)),
+            Playable::Episode(episode) => Some(Nav::ShowDetail(episode.show.clone())),
+        }
+    }
+
     pub fn cover_image_url(&self, width: f64, height: f64) -> Option<&str> {
         match &self.item {
-            Playable::Track(track) => {
-                let album = track.album.as_ref().or(match &self.origin {
-                    PlaybackOrigin::Album(album) => Some(album),
-                    _ => None,
-                })?;
-                Some(&album.image(width, height)?.url)
-            }
+            Playable::Track(_) => Some(&self.track_album()?.image(width, height)?.url),
             Playable::Episode(episode) => Some(&episode.image(width, height)?.url),
+        }
+    }
+
+    pub fn cover_image_urls(&self, size: f64) -> Vec<Arc<str>> {
+        match &self.item {
+            Playable::Track(_) => self.track_album().map_or_else(Vec::new, |album| {
+                super::Image::cover_urls(&album.images, size)
+            }),
+            Playable::Episode(episode) => super::Image::cover_urls(&episode.images, size),
         }
     }
 
@@ -143,6 +175,7 @@ impl NowPlaying {
 pub enum PlaybackOrigin {
     Home,
     Library,
+    ArtistTracks(ArtistLink),
     Album(AlbumLink),
     Playlist(PlaylistLink),
     Show(ShowLink),
@@ -155,6 +188,7 @@ impl PlaybackOrigin {
         match &self {
             PlaybackOrigin::Home => Nav::Home,
             PlaybackOrigin::Library => Nav::SavedTracks,
+            PlaybackOrigin::ArtistTracks(link) => Nav::ArtistTracks(link.clone()),
             PlaybackOrigin::Album(link) => Nav::AlbumDetail(link.clone(), None),
             PlaybackOrigin::Playlist(link) => Nav::PlaylistDetail(link.clone()),
             PlaybackOrigin::Show(link) => Nav::ShowDetail(link.clone()),
@@ -167,13 +201,14 @@ impl PlaybackOrigin {
 impl fmt::Display for PlaybackOrigin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self {
-            PlaybackOrigin::Home => f.write_str("Home"),
-            PlaybackOrigin::Library => f.write_str("Saved Tracks"),
+            PlaybackOrigin::Home => f.write_str("Главная"),
+            PlaybackOrigin::Library => f.write_str("Любимые треки"),
+            PlaybackOrigin::ArtistTracks(link) => link.name.fmt(f),
             PlaybackOrigin::Album(link) => link.name.fmt(f),
             PlaybackOrigin::Playlist(link) => link.name.fmt(f),
             PlaybackOrigin::Show(link) => link.name.fmt(f),
             PlaybackOrigin::Search(query) => query.fmt(f),
-            PlaybackOrigin::SongRadio(_) => f.write_str("Song Radio"),
+            PlaybackOrigin::SongRadio(_) => f.write_str("Радио по треку"),
         }
     }
 }

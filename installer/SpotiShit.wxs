@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="SpotiShit" Language="1049" Codepage="1251"
+           Version="$(var.Version)" Manufacturer="SpotiShit"
+           UpgradeCode="251A8F27-B5B6-49E4-93CE-5BD58010825B">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Platform="x64" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="Уже установлена более новая версия SpotiShit." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="SpotiShit.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="SpotiShit.ico" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="PREVIOUSINSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="FindPreviousInstallFolder" Root="HKCU"
+                      Key="Software\SpotiShit\Installer" Name="InstallFolder" Type="raw" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Value="[PREVIOUSINSTALLFOLDER]" Before="CostFinalize" Sequence="both">
+      PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER
+    </SetProperty>
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <UIRef Id="WixUI_InstallDir" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLFOLDER" Name="SpotiShit">
+          <Component Id="Player" Guid="02C39130-EE29-4887-B3FA-F83917CF6B07">
+            <File Source="$(var.BundleRoot)\SpotiShit.exe" />
+            <File Source="$(var.BundleRoot)\WebView2Loader.dll" />
+            <File Source="$(var.SourceRoot)\installer\PsstFast-Vless.ps1" />
+            <File Source="$(var.SourceRoot)\installer\Start-Psst-Soloist.ps1" />
+            <File Source="$(var.SoloistSetupPath)" />
+            <File Name="Psst-LICENSE.txt" Source="$(var.SourceRoot)\LICENSE.md" />
+            <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\SpotiShit\Installer" Name="InstallFolder"
+                           Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+          </Component>
+          <Directory Id="XrayFolder" Name="xray">
+            <Component Id="Xray" Guid="199E79A8-3E8E-4A9A-B44E-B994C662B5BB">
+              <File Source="$(var.BundleRoot)\xray\xray.exe" />
+              <File Name="LICENSE.txt" Source="$(var.BundleRoot)\xray\LICENSE" />
+              <RemoveFolder Id="RemoveXrayFolder" On="uninstall" />
+              <RegistryValue Root="HKCU" Key="Software\SpotiShit\Installer" Name="XrayFolder"
+                             Type="string" Value="[XrayFolder]" KeyPath="yes" />
+            </Component>
+          </Directory>
+          <Directory Id="SoloistFolder" Name="soloist">
+            <Component Id="SoloistImportFolder" Guid="A5BE76C6-6FB8-481D-A9E1-ABB26D88DD16">
+              <CreateFolder />
+              <RemoveFolder Id="RemoveEmptySoloistFolder" On="uninstall" />
+              <RegistryValue Root="HKCU" Key="Software\SpotiShit\Installer" Name="SoloistFolder"
+                             Type="string" Value="[SoloistFolder]" KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="SpotiShit">
+          <Component Id="MenuShortcuts" Guid="B774116F-0D8B-4A18-85E1-429247B6D6BB">
+            <Shortcut Id="LaunchSpotiShit" Name="SpotiShit" Target="[INSTALLFOLDER]SpotiShit.exe"
+                      WorkingDirectory="INSTALLFOLDER" Icon="SpotiShit.ico" />
+            <Shortcut Id="ConfigureSoloist" Name="Настроить Spotify Soloist"
+                      Target="[SystemFolder]WindowsPowerShell\v1.0\powershell.exe"
+                      Arguments="-NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Setup-Soloist.ps1&quot;"
+                      WorkingDirectory="INSTALLFOLDER" Icon="SpotiShit.ico" />
+            <RemoveFolder Id="RemoveMenuFolder" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\SpotiShit\Installer" Name="Source"
+                           Type="string" Value="[SourceDir]" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Title="SpotiShit" Level="1">
+      <ComponentRef Id="Player" />
+      <ComponentRef Id="Xray" />
+      <ComponentRef Id="SoloistImportFolder" />
+      <ComponentRef Id="MenuShortcuts" />
+    </Feature>
+  </Product>
+</Wix>

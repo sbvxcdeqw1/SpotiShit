@@ -21,6 +21,8 @@ pub const QUIT_APP_WITH_SAVE: Selector = Selector::new("app.quit-with-save");
 pub const SET_FOCUS: Selector = Selector::new("app.set-focus");
 pub const COPY: Selector<String> = Selector::new("app.copy-to-clipboard");
 pub const GO_TO_URL: Selector<String> = Selector::new("app.go-to-url");
+pub const PLAY_SPOTIFY_DJ: Selector = Selector::new("app.play-spotify-dj");
+pub const CHANGE_SPOTIFY_DJ_MIX: Selector = Selector::new("app.change-spotify-dj-mix");
 
 // Find
 pub const TOGGLE_FINDER: Selector = Selector::new("app.show-finder");
@@ -49,6 +51,7 @@ pub const PLAYBACK_RESUMING: Selector = Selector::new("app.playback-resuming");
 pub const PLAYBACK_BLOCKED: Selector = Selector::new("app.playback-blocked");
 pub const PLAYBACK_STOPPED: Selector = Selector::new("app.playback-stopped");
 pub const PLAYBACK_LOAD_FAILED: Selector<String> = Selector::new("app.playback-load-failed");
+pub const SPOTIFY_KEY_REJECTED: Selector<ItemId> = Selector::new("app.spotify-key-rejected");
 pub const PLAYBACK_UNPLAYABLE: Selector<ItemId> = Selector::new("app.playback-unplayable");
 
 // Playback restore

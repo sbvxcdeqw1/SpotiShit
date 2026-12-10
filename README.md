@@ -1,4 +1,31 @@
-# Psst
+# SpotiShit
+
+SpotiShit — открытый форк [Psst](https://github.com/jpochyla/psst) на Rust для Windows. Лицензия проекта — [MIT](LICENSE.md).
+
+## Установка
+
+1. Скачайте и запустите [SpotiShit-Setup-x64.msi](https://github.com/sbvxcdeqw1/SpotiShit/releases/latest/download/SpotiShit-Setup-x64.msi).
+2. Откройте SpotiShit и войдите в свой аккаунт Spotify Premium. Для функций Web API укажите собственный Client ID. В [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) укажите Redirect URI `http://127.0.0.1:8888/login` и включите Web API.
+3. Для воспроизведения через Soloist и входа в Spotify DJ скачайте [официальный Spotify Soloist](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates). Откройте **Настроить Spotify Soloist** в меню «Пуск», выберите `soloist.exe` и введите свой ключ при первой привязке.
+
+## Возможности
+
+- Canvas и синхронизированный текст в панели «Сейчас играет». Нажатие на Canvas раскрывает кадр. Пауза музыки останавливает анимацию.
+- Spotify DJ и смена подборки через привязанный Soloist.
+- Последовательное воспроизведение любимых треков и полный список песен исполнителя.
+- Сохранение громкости, последней песни и положения окна.
+- Показ нагрузки в **Настройки → Ресурсы**. Настройка VLESS доступна в **Настройки → Основные**.
+- Проверка обновлений Windows при запуске и каждые три часа, пока приложение открыто. При наличии новой версии в верхней панели появится кнопка «Обновить».
+
+Для Canvas нужен [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Для VLESS нужен ProxiFyre. Установщик включает Xray-core 26.11.9, [его исходный код и лицензия](https://github.com/XTLS/Xray-core/tree/v26.11.9) доступны в репозитории XTLS.
+
+## Сборка
+
+Соберите Windows EXE командой `cargo build --locked --release -p psst-gui`. Для MSI подготовьте папку сборки с `SpotiShit.exe` (переименованный `target/release/psst-gui.exe`), x64-версией `WebView2Loader.dll` из Microsoft WebView2 SDK, файлами `xray/xray.exe` и `xray/LICENSE` из официальной сборки Xray и запустите `installer/Build-Installer.ps1 -BundleRoot <папка сборки> -WixPath <папка WiX 3>`.
+
+Автообновление загружает `SpotiShit-Setup-x64.msi` из последнего стабильного релиза [GitHub Releases](https://github.com/sbvxcdeqw1/SpotiShit/releases) и сверяет SHA-256 по метаданным GitHub. Тег релиза должен совпадать с версией установщика, например `v1.0.0`.
+
+## Оригинальный проект
 
 A fast Spotify client with a native GUI written in Rust, without Electron.
 Psst is still very early in development, lacking in features, stability, and general user experience.

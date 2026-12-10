@@ -16,12 +16,11 @@ pub const LOAD_PROFILE: Selector = Selector::new("app.user.load-profile");
 
 pub fn user_widget() -> impl Widget<AppState> {
     let is_connected = Either::new(
-        // TODO: Avoid the locking here.
-        |state: &AppState, _| state.session.is_connected(),
-        Label::new("Connected")
+        |state: &AppState, _| state.soloist_active || state.session.is_connected(),
+        Label::new("Подключено")
             .with_text_color(theme::PLACEHOLDER_COLOR)
             .with_text_size(theme::TEXT_SIZE_SMALL),
-        Label::new("Disconnected")
+        Label::new("Нет подключения")
             .with_text_color(theme::PLACEHOLDER_COLOR)
             .with_text_size(theme::TEXT_SIZE_SMALL),
     );

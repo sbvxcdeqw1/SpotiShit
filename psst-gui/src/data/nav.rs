@@ -10,12 +10,14 @@ use crate::data::{AlbumLink, ArtistLink, PlaylistLink, ShowLink};
 #[derive(Copy, Clone, Debug, Data, PartialEq, Eq, Hash)]
 pub enum Route {
     Home,
+    Preferences,
     Lyrics,
     SavedTracks,
     SavedAlbums,
     Shows,
     SearchResults,
     ArtistDetail,
+    ArtistTracks,
     AlbumDetail,
     ShowDetail,
     PlaylistDetail,
@@ -26,6 +28,7 @@ pub enum Route {
 pub enum Nav {
     #[default]
     Home,
+    Preferences,
     Lyrics,
     SavedTracks,
     SavedAlbums,
@@ -33,6 +36,7 @@ pub enum Nav {
     SearchResults(Arc<str>),
     AlbumDetail(AlbumLink, Option<TrackId>),
     ArtistDetail(ArtistLink),
+    ArtistTracks(ArtistLink),
     PlaylistDetail(PlaylistLink),
     ShowDetail(ShowLink),
     SongRadio(TrackId),
@@ -42,6 +46,7 @@ impl Nav {
     pub fn route(&self) -> Route {
         match self {
             Nav::Home => Route::Home,
+            Nav::Preferences => Route::Preferences,
             Nav::Lyrics => Route::Lyrics,
             Nav::SavedTracks => Route::SavedTracks,
             Nav::SavedAlbums => Route::SavedAlbums,
@@ -49,6 +54,7 @@ impl Nav {
             Nav::SearchResults(_) => Route::SearchResults,
             Nav::AlbumDetail(_, _) => Route::AlbumDetail,
             Nav::ArtistDetail(_) => Route::ArtistDetail,
+            Nav::ArtistTracks(_) => Route::ArtistTracks,
             Nav::PlaylistDetail(_) => Route::PlaylistDetail,
             Nav::ShowDetail(_) => Route::ShowDetail,
             Nav::SongRadio(_) => Route::SongRadio,
@@ -57,33 +63,37 @@ impl Nav {
 
     pub fn title(&self) -> String {
         match self {
-            Nav::Home => "Home".to_string(),
-            Nav::Lyrics => "Lyrics".to_string(),
-            Nav::SavedTracks => "Saved Tracks".to_string(),
-            Nav::SavedAlbums => "Saved Albums".to_string(),
-            Nav::Shows => "Podcasts".to_string(),
+            Nav::Home => "Главная".to_string(),
+            Nav::Preferences => "Настройки".to_string(),
+            Nav::Lyrics => "Текст песни".to_string(),
+            Nav::SavedTracks => "Любимые треки".to_string(),
+            Nav::SavedAlbums => "Сохранённые альбомы".to_string(),
+            Nav::Shows => "Подкасты".to_string(),
             Nav::SearchResults(query) => query.to_string(),
             Nav::AlbumDetail(link, _) => link.name.to_string(),
             Nav::ArtistDetail(link) => link.name.to_string(),
+            Nav::ArtistTracks(link) => format!("Все треки · {}", link.name),
             Nav::PlaylistDetail(link) => link.name.to_string(),
             Nav::ShowDetail(link) => link.name.to_string(),
-            Nav::SongRadio(_) => "Song Radio".to_string(),
+            Nav::SongRadio(_) => "Радио по треку".to_string(),
         }
     }
 
     pub fn full_title(&self) -> String {
         match self {
-            Nav::Home => "Home".to_string(),
-            Nav::Lyrics => "Lyrics".to_string(),
-            Nav::SavedTracks => "Saved Tracks".to_string(),
-            Nav::SavedAlbums => "Saved Albums".to_string(),
-            Nav::Shows => "Saved Shows".to_string(),
-            Nav::SearchResults(query) => format!("Search \"{query}\""),
-            Nav::AlbumDetail(link, _) => format!("Album \"{}\"", link.name),
-            Nav::ArtistDetail(link) => format!("Artist \"{}\"", link.name),
-            Nav::PlaylistDetail(link) => format!("Playlist \"{}\"", link.name),
-            Nav::ShowDetail(link) => format!("Show \"{}\"", link.name),
-            Nav::SongRadio(_) => "Song Radio".to_string(),
+            Nav::Home => "Главная".to_string(),
+            Nav::Preferences => "Настройки".to_string(),
+            Nav::Lyrics => "Текст песни".to_string(),
+            Nav::SavedTracks => "Любимые треки".to_string(),
+            Nav::SavedAlbums => "Сохранённые альбомы".to_string(),
+            Nav::Shows => "Сохранённые подкасты".to_string(),
+            Nav::SearchResults(query) => format!("Поиск «{query}»"),
+            Nav::AlbumDetail(link, _) => format!("Альбом «{}»", link.name),
+            Nav::ArtistDetail(link) => format!("Исполнитель «{}»", link.name),
+            Nav::ArtistTracks(link) => format!("Все треки · {}", link.name),
+            Nav::PlaylistDetail(link) => format!("Плейлист «{}»", link.name),
+            Nav::ShowDetail(link) => format!("Подкаст «{}»", link.name),
+            Nav::SongRadio(_) => "Радио по треку".to_string(),
         }
     }
 }

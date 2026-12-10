@@ -170,6 +170,7 @@ impl<T: Data, S: Shape, W: Widget<T>> Widget<T> for Clip<S, W> {
 pub enum Border {
     Top,
     Bottom,
+    Left,
 }
 
 impl Border {
@@ -181,11 +182,15 @@ impl Border {
 
         Painter::new(move |ctx, _, env| {
             let h = 1.0;
-            let y = match self {
-                Self::Top => h / 2.0,
-                Self::Bottom => ctx.size().height - h / 2.0,
+            let size = ctx.size();
+            let line = match self {
+                Self::Top => Line::new((0.0, h / 2.0), (size.width, h / 2.0)),
+                Self::Bottom => Line::new(
+                    (0.0, size.height - h / 2.0),
+                    (size.width, size.height - h / 2.0),
+                ),
+                Self::Left => Line::new((h / 2.0, 0.0), (h / 2.0, size.height)),
             };
-            let line = Line::new((0.0, y), (ctx.size().width, y));
             ctx.stroke(line, &color.resolve(env), h);
         })
     }

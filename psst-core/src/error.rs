@@ -26,6 +26,7 @@ pub enum Error {
     OAuthError(String),
     OAuthInvalidGrant,
     AudioKeyRejected,
+    PlaybackLoadTimeout,
 }
 
 impl error::Error for Error {}
@@ -62,8 +63,7 @@ impl fmt::Display for Error {
             | Self::AudioOutputError(err)
             | Self::ScrobblerError(err)
             | Self::AudioProbeError(err) => err.fmt(f),
-            Self::InvalidStateError(err)
-            | Self::UnimplementedError(err) => err.fmt(f),
+            Self::InvalidStateError(err) | Self::UnimplementedError(err) => err.fmt(f),
             Self::IoError(err) => err.fmt(f),
             Self::SendError => write!(f, "Failed to send into a channel"),
             Self::RecvTimeoutError(err) => write!(f, "Channel receive timeout: {err}"),
@@ -71,6 +71,7 @@ impl fmt::Display for Error {
             Self::OAuthError(msg) => write!(f, "OAuth error: {msg}"),
             Self::OAuthInvalidGrant => write!(f, "Spotify login expired, please log in again"),
             Self::AudioKeyRejected => write!(f, "Spotify refused the audio key for this track"),
+            Self::PlaybackLoadTimeout => write!(f, "Track loading timed out"),
         }
     }
 }
@@ -94,5 +95,7 @@ impl From<RecvTimeoutError> for Error {
 }
 
 impl From<protobuf::Error> for Error {
-    fn from(err: protobuf::Error) -> Self { Error::InvalidStateError(err.into()) }
+    fn from(err: protobuf::Error) -> Self {
+        Error::InvalidStateError(err.into())
+    }
 }

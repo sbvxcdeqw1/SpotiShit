@@ -104,7 +104,7 @@ pub fn error_widget() -> impl Widget<Error> {
     let error = Flex::column()
         .cross_axis_alignment(CrossAxisAlignment::Start)
         .with_child(
-            Label::new("Error:")
+            Label::new("Ошибка")
                 .with_font(theme::UI_FONT_MEDIUM)
                 .with_text_color(theme::PLACEHOLDER_COLOR),
         )

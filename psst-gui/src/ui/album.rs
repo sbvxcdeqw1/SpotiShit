@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
 use druid::{
-    widget::{CrossAxisAlignment, Flex, Label, LineBreaking, List, ViewSwitcher},
+    widget::{Container, CrossAxisAlignment, Flex, Label, LineBreaking, List, ViewSwitcher},
     LensExt, LocalizedString, Menu, MenuItem, Selector, Size, UnitPoint, Widget, WidgetExt,
 };
 
 use crate::{
     cmd,
     data::{
-        Album, AlbumDetail, AlbumLink, AppState, ArtistLink, Cached, Ctx, Library, Nav, Playable,
-        PlaybackOrigin, WithCtx,
+        Album, AlbumDetail, AlbumLink, AppState, ArtistLink, Cached, Ctx, Image, Library, Nav,
+        Playable, PlaybackOrigin, WithCtx,
     },
     ui::playable::PlayableIter,
     webapi::WebApi,
@@ -42,7 +42,8 @@ pub fn detail_widget() -> impl Widget<AppState> {
 }
 
 fn loaded_detail_widget() -> impl Widget<WithCtx<Cached<Arc<Album>>>> {
-    let album_cover = rounded_cover_widget(theme::grid(10.0))
+    let album_cover = cover_widget(152.0, true)
+        .clip(Size::new(152.0, 152.0).to_rounded_rect(12.0))
         .lens(Ctx::data())
         .context_menu(album_ctx_menu);
 
@@ -59,18 +60,23 @@ fn loaded_detail_widget() -> impl Widget<WithCtx<Cached<Arc<Album>>>> {
 
     let album_info = Flex::column()
         .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_child(theme::page_title(|album: &Arc<Album>, _env: &_| {
+            album.name.to_string()
+        }))
+        .with_spacer(8.0)
         .with_child(album_artists)
         .with_default_spacer()
         .with_child(album_date)
         .with_default_spacer()
-        .with_child(album_label)
-        .padding(theme::grid(1.0));
+        .with_child(album_label);
 
-    let album_top = Flex::row()
-        .with_spacer(theme::grid(4.2))
-        .with_child(album_cover)
-        .with_default_spacer()
-        .with_flex_child(album_info.lens(Ctx::data()), 1.0);
+    let album_top = theme::panel(
+        Flex::row()
+            .with_child(album_cover)
+            .with_spacer(22.0)
+            .with_flex_child(album_info.lens(Ctx::data()), 1.0),
+        theme::HERO_SURFACE,
+    );
 
     let album_tracks = playable::list_widget(playable::Display {
         track: track::Display {
@@ -83,22 +89,24 @@ fn loaded_detail_widget() -> impl Widget<WithCtx<Cached<Arc<Album>>>> {
 
     Flex::column()
         .cross_axis_alignment(CrossAxisAlignment::Start)
-        .with_spacer(theme::grid(1.0))
+        .with_spacer(10.0)
         .with_child(album_top)
-        .with_spacer(theme::grid(1.0))
+        .with_spacer(16.0)
         .with_child(album_tracks)
+        .padding((8.0, 0.0, 8.0, 24.0))
         .lens(Ctx::map(Cached::data))
 }
 
-fn cover_widget(size: f64) -> impl Widget<Arc<Album>> {
-    RemoteImage::new(utils::placeholder_widget(), move |album: &Arc<Album>, _| {
-        album.image(size, size).map(|image| image.url.clone())
-    })
-    .fix_size(size, size)
+fn cover_widget(size: f64, early: bool) -> impl Widget<Arc<Album>> {
+    let cover =
+        RemoteImage::with_fallbacks(utils::placeholder_widget(), move |album: &Arc<Album>, _| {
+            Image::cover_urls(&album.images, size)
+        });
+    (if early { cover.load_early() } else { cover }).fix_size(size, size)
 }
 
 fn rounded_cover_widget(size: f64) -> impl Widget<Arc<Album>> {
-    cover_widget(size).clip(Size::new(size, size).to_rounded_rect(4.0))
+    cover_widget(size, false).clip(Size::new(size, size).to_rounded_rect(4.0))
 }
 
 pub fn album_widget(horizontal: bool) -> impl Widget<WithCtx<Arc<Album>>> {
@@ -154,9 +162,10 @@ pub fn album_widget(horizontal: bool) -> impl Widget<WithCtx<Arc<Album>>> {
                     .with_child(album_date)
                     .align_horizontal(UnitPoint::CENTER)
                     .align_vertical(UnitPoint::TOP)
-                    .fix_size(theme::grid(16.0), theme::grid(8.0)),
+                    .fix_size(theme::grid(16.0), theme::grid(10.0))
+                    .clip(Size::new(theme::grid(16.0), theme::grid(10.0)).to_rect()),
             )
-            .align_left()
+            .align_horizontal(UnitPoint::LEFT)
     } else {
         Flex::row()
             .with_child(album_cover)
@@ -174,15 +183,23 @@ pub fn album_widget(horizontal: bool) -> impl Widget<WithCtx<Arc<Album>>> {
             .align_left()
     };
 
-    album_layout
-        .padding(theme::grid(1.0))
-        .lens(Ctx::data())
-        .link()
-        .rounded(theme::BUTTON_BORDER_RADIUS)
-        .on_left_click(|ctx, _, album, _| {
-            ctx.submit_command(cmd::NAVIGATE.with(Nav::AlbumDetail(album.data.link(), None)));
-        })
-        .context_menu(album_ctx_menu)
+    Container::new(
+        album_layout
+            .padding(theme::grid(1.0))
+            .lens(Ctx::data())
+            .link()
+            .rounded(theme::BUTTON_BORDER_RADIUS)
+            .on_left_click(|ctx, _, album, _| {
+                ctx.submit_command(cmd::NAVIGATE.with(Nav::AlbumDetail(album.data.link(), None)));
+            })
+            .context_menu(album_ctx_menu),
+    )
+    .background(if horizontal {
+        theme::GREY_600
+    } else {
+        theme::LINK_COLD_COLOR
+    })
+    .rounded(theme::BUTTON_BORDER_RADIUS)
 }
 
 fn album_ctx_menu(album: &WithCtx<Arc<Album>>) -> Menu<AppState> {
@@ -198,7 +215,7 @@ fn album_menu(album: &Arc<Album>, library: &Arc<Library>) -> Menu<AppState> {
             LocalizedString::new("menu-item-show-artist-name")
                 .with_placeholder(format!("Go to Artist \"{}\"", artist_link.name))
         } else {
-            LocalizedString::new("menu-item-show-artist").with_placeholder("Go to Artist")
+            LocalizedString::new("menu-item-show-artist").with_placeholder("Перейти к исполнителю")
         };
         menu = menu.entry(
             MenuItem::new(title)
@@ -208,7 +225,8 @@ fn album_menu(album: &Arc<Album>, library: &Arc<Library>) -> Menu<AppState> {
 
     menu = menu.entry(
         MenuItem::new(
-            LocalizedString::new("menu-item-copy-link").with_placeholder("Copy Link to Album"),
+            LocalizedString::new("menu-item-copy-link")
+                .with_placeholder("Скопировать ссылку на альбом"),
         )
         .command(cmd::COPY.with(album.url())),
     );
@@ -219,7 +237,7 @@ fn album_menu(album: &Arc<Album>, library: &Arc<Library>) -> Menu<AppState> {
         menu = menu.entry(
             MenuItem::new(
                 LocalizedString::new("menu-item-remove-from-library")
-                    .with_placeholder("Remove Album from Library"),
+                    .with_placeholder("Удалить альбом из медиатеки"),
             )
             .command(library::UNSAVE_ALBUM.with(album.link())),
         );
@@ -227,7 +245,7 @@ fn album_menu(album: &Arc<Album>, library: &Arc<Library>) -> Menu<AppState> {
         menu = menu.entry(
             MenuItem::new(
                 LocalizedString::new("menu-item-save-to-library")
-                    .with_placeholder("Save Album to Library"),
+                    .with_placeholder("Сохранить альбом в медиатеку"),
             )
             .command(library::SAVE_ALBUM.with(album.clone())),
         );

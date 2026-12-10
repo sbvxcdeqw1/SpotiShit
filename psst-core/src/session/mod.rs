@@ -1,7 +1,7 @@
 pub mod audio_key;
-pub mod mercury;
-pub mod login5;
 pub mod client_token;
+pub mod login5;
+pub mod mercury;
 pub mod token;
 
 use std::{
@@ -12,9 +12,10 @@ use std::{
         Arc,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 
@@ -76,18 +77,20 @@ impl SessionService {
         self.shutdown();
     }
 
-    /// Returns true if a session worker is actively servicing the connected
-    /// session.  We return false here after any case of I/O errors or an
-    /// explicit session shutdown.
+    /// Reports whether a session worker is active without waiting on a
+    /// concurrent connection setup or shutdown.
     pub fn is_connected(&self) -> bool {
-        matches!(self.connected.lock().as_ref(), Some(worker) if !worker.has_terminated())
+        self.connected.try_lock().is_some_and(|connected| {
+            connected
+                .as_ref()
+                .is_some_and(|worker| !worker.has_terminated())
+        })
     }
 
     /// Return a handle for the connected session.  In case no connection is
     /// open, *synchronously* connect, start the worker and keep it as active.
-    /// Although a lock is held for the whole duration  of connection setup,
-    /// `SessionConnection::open` has an internal timeout, and should give up in
-    /// a timely manner.
+    /// Connection setup holds the session lock, so call this from a worker
+    /// thread when opening a connection on behalf of a UI.
     pub fn connected(&self) -> Result<SessionHandle, Error> {
         let mut connected = self.connected.lock();
         let is_connected_and_not_terminated =
@@ -118,6 +121,27 @@ impl SessionService {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_returns_while_connection_is_being_opened() {
+        let session = SessionService::empty();
+        let connecting = session.connected.lock();
+        let observer = session.clone();
+        let (send, receive) = crossbeam_channel::bounded(1);
+        let thread = thread::spawn(move || {
+            send.send(observer.is_connected()).unwrap();
+        });
+
+        let status = receive.recv_timeout(Duration::from_secs(2));
+        drop(connecting);
+        thread.join().unwrap();
+        assert_eq!(status, Ok(false));
+    }
+}
+
 /// Successful connection through the Spotify Shannon-encrypted TCP channel.
 pub struct SessionConnection {
     /// Credentials re-usable in the next authentication (i.e. username and
@@ -136,6 +160,9 @@ impl SessionConnection {
         let ap_list = Transport::resolve_ap_with_fallback(proxy_url);
         let mut transport = Transport::connect(&ap_list, proxy_url)?;
         let credentials = transport.authenticate(config.login_creds)?;
+        // The live decoder can wait for unsolicited messages on an idle
+        // connection. Only the handshake and authentication need this deadline.
+        transport.stream.set_read_timeout(None)?;
         Ok(Self {
             credentials,
             transport,
@@ -234,7 +261,7 @@ impl SessionHandle {
             .send(DispatchCmd::MercuryReq { callback, request })
             .ok()
             .ok_or(Error::SessionDisconnected)?;
-        let response = receiver.recv().ok().ok_or(Error::SessionDisconnected)?;
+        let response = receive_session_reply(receiver)?;
         let first_part = response
             .payload
             .into_iter()
@@ -253,7 +280,7 @@ impl SessionHandle {
             })
             .ok()
             .ok_or(Error::SessionDisconnected)?;
-        receiver.recv().ok().ok_or(Error::SessionDisconnected)?
+        receive_session_reply(receiver)?
     }
 
     pub fn get_country_code(&self) -> Option<String> {
@@ -261,12 +288,21 @@ impl SessionHandle {
         self.sender
             .send(DispatchCmd::CountryCodeReq { callback })
             .ok()?;
-        receiver.recv().ok()?
+        receive_session_reply(receiver).ok()?
     }
 
     pub fn request_shutdown(&self) {
         let _ = self.sender.send(DispatchCmd::Shutdown);
     }
+}
+
+fn receive_session_reply<T>(receiver: Receiver<T>) -> Result<T, Error> {
+    receiver
+        .recv_timeout(Duration::from_secs(8))
+        .map_err(|error| match error {
+            RecvTimeoutError::Disconnected => Error::SessionDisconnected,
+            RecvTimeoutError::Timeout => Error::PlaybackLoadTimeout,
+        })
 }
 
 /// Read Shannon messages from the TCP stream one by one and send them to

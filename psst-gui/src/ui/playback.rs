@@ -1,45 +1,77 @@
-use std::time::Duration;
-
 use druid::{
-    kurbo::{Affine, BezPath},
     widget::{CrossAxisAlignment, Either, Flex, Label, LineBreaking, Spinner, ViewSwitcher},
     BoxConstraints, Cursor, Data, Env, Event, EventCtx, LayoutCtx, LensExt, LifeCycle,
-    LifeCycleCtx, MouseButton, PaintCtx, Point, Rect, RenderContext, Size, UpdateCtx, Widget,
-    WidgetExt, WidgetPod,
+    LifeCycleCtx, Menu, MenuItem, MouseButton, PaintCtx, Point, Rect, RenderContext, Size,
+    UpdateCtx, Widget, WidgetExt, WidgetPod,
 };
-use itertools::Itertools;
 
 use crate::{
-    cmd::{self, ADD_TO_QUEUE, SHOW_ARTWORK, TOGGLE_LYRICS},
+    cmd::{self, ADD_TO_QUEUE, SHOW_ARTWORK},
     controller::PlaybackController,
     data::{
-        AppState, AudioAnalysis, Episode, NowPlaying, Playable, PlayableMatcher, Playback,
-        PlaybackOrigin, PlaybackState, QueueBehavior, ShowLink, Track, TrackId,
+        AppState, Episode, NowPlaying, Playable, PlayableMatcher, Playback, PlaybackOrigin,
+        PlaybackState, QueueBehavior, ShowLink, Track, TrackId,
     },
     webapi::WebApi,
     widget::{
         icons::{self, SvgIcon},
-        Empty, Maybe, MyWidgetExt, RemoteImage,
+        Border, Empty, Maybe, MyWidgetExt, RemoteImage,
     },
 };
 
-use super::{episode, library, theme, track, utils};
+use super::{episode, library, theme, track, track_remove, utils};
 
 pub fn panel_widget() -> impl Widget<AppState> {
-    let seek_bar = Maybe::or_empty(SeekBar::new).lens(Playback::now_playing);
-    let item_info = Maybe::or_empty(playing_item_widget).lens(Playback::now_playing);
-    let controls = Either::new(
-        |playback, _| playback.now_playing.is_some(),
-        player_widget(),
-        Empty,
+    let item_info = Either::new(
+        |playback: &Playback, _| playback.dj_speaking,
+        Flex::column()
+            .cross_axis_alignment(CrossAxisAlignment::Start)
+            .with_child(Label::new("Spotify DJ").with_font(theme::UI_FONT_MEDIUM))
+            .with_child(
+                Label::new("Голос DJ")
+                    .with_text_color(theme::PLACEHOLDER_COLOR)
+                    .with_text_size(theme::TEXT_SIZE_SMALL),
+            )
+            .padding(theme::grid(2.0)),
+        Either::new(
+            |playback: &Playback, _| playback.now_playing.is_some(),
+            Maybe::or_empty(playing_item_widget).lens(Playback::now_playing),
+            Label::new("Выберите трек")
+                .with_text_color(theme::PLACEHOLDER_COLOR)
+                .padding(theme::grid(2.0)),
+        ),
     );
     Flex::column()
-        .with_child(seek_bar)
-        .with_child(BarLayout::new(item_info, controls))
-        .lens(AppState::playback)
+        .with_child(SeekBar::new().lens(AppState::playback))
+        .with_child(
+            Flex::row()
+                .must_fill_main_axis(true)
+                .with_child(time_label(false))
+                .with_flex_spacer(1.0)
+                .with_child(time_label(true))
+                .padding((SEEK_INSET, 0.0))
+                .fix_height(16.0)
+                .lens(AppState::playback),
+        )
+        .with_child(
+            BarLayout::new(
+                item_info.lens(AppState::playback),
+                player_widget().lens(AppState::playback),
+                Flex::column()
+                    .with_child(Label::new("Громкость").with_text_size(theme::TEXT_SIZE_SMALL))
+                    .with_spacer(4.0)
+                    .with_child(super::volume_slider())
+                    .fix_width(184.0)
+                    .padding_right(theme::grid(1.0)),
+            )
+            .expand_width()
+            .fix_height(80.0),
+        )
+        .background(Border::Top.with_color(theme::GREY_500))
+        .background(theme::PLAYER_SURFACE)
         .controller(PlaybackController::new())
         .on_command(ADD_TO_QUEUE, |_, _, data| {
-            data.info_alert("Track added to queue.")
+            data.info_alert("Трек добавлен в очередь.")
         })
         .on_command_async(
             cmd::RESTORE_LAST_TRACK,
@@ -57,7 +89,7 @@ pub fn panel_widget() -> impl Widget<AppState> {
 }
 
 fn playing_item_widget() -> impl Widget<NowPlaying> {
-    let cover_art = cover_widget(theme::grid(8.0));
+    let cover_art = now_playing_cover(theme::grid(7.0), 4.0);
 
     let name = PlayableMatcher::new()
         .track(
@@ -72,15 +104,20 @@ fn playing_item_widget() -> impl Widget<NowPlaying> {
                 .with_font(theme::UI_FONT_MEDIUM)
                 .lens(Episode::name.in_arc()),
         )
-        .lens(NowPlaying::item);
+        .lens(NowPlaying::item)
+        .link()
+        .rounded(4.0)
+        .on_left_click(|ctx, _, item: &mut NowPlaying, _| {
+            ctx.submit_command(cmd::NAVIGATE.with(item.origin.to_nav()));
+        });
 
     let detail = PlayableMatcher::new()
-        .track(
-            Label::raw()
-                .with_line_break_mode(LineBreaking::Clip)
-                .with_text_size(theme::TEXT_SIZE_SMALL)
-                .lens(Track::lens_artist_name().in_arc()),
-        )
+        .track(track::credits_links(
+            true,
+            false,
+            Some(theme::TEXT_SIZE_SMALL),
+            false,
+        ))
         .episode(
             Label::raw()
                 .with_line_break_mode(LineBreaking::Clip)
@@ -89,19 +126,31 @@ fn playing_item_widget() -> impl Widget<NowPlaying> {
         )
         .lens(NowPlaying::item);
 
+    let open_origin = |ctx: &mut EventCtx, _: &druid::MouseEvent, origin: &mut PlaybackOrigin, _: &Env| {
+        ctx.submit_command(cmd::NAVIGATE.with(origin.to_nav()));
+    };
     let origin = ViewSwitcher::new(
         |origin: &PlaybackOrigin, _| origin.clone(),
-        |origin, _, _| {
+        move |origin, _, _| {
             Flex::row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .with_flex_child(
                     Label::dynamic(|origin: &PlaybackOrigin, _| origin.to_string())
                         .with_line_break_mode(LineBreaking::Clip)
-                        .with_text_size(theme::TEXT_SIZE_SMALL),
+                        .with_text_size(theme::TEXT_SIZE_SMALL)
+                        .link()
+                        .rounded(4.0)
+                        .on_left_click(open_origin),
                     1.0,
                 )
                 .with_spacer(theme::grid(0.25))
-                .with_child(playback_origin_icon(origin).scale(theme::ICON_SIZE_SMALL))
+                .with_child(
+                    playback_origin_icon(origin)
+                        .scale(theme::ICON_SIZE_SMALL)
+                        .link()
+                        .rounded(4.0)
+                        .on_left_click(open_origin),
+                )
                 .boxed()
         },
     )
@@ -118,9 +167,6 @@ fn playing_item_widget() -> impl Widget<NowPlaying> {
                     .with_child(detail)
                     .with_spacer(2.0)
                     .with_child(origin)
-                    .on_click(|ctx, now_playing, _| {
-                        ctx.submit_command(cmd::NAVIGATE.with(now_playing.origin.to_nav()));
-                    })
                     .context_menu(|now_playing| match &now_playing.item {
                         Playable::Track(track) => {
                             track::track_menu(track, &now_playing.library, &now_playing.origin)
@@ -158,36 +204,48 @@ fn playing_item_widget() -> impl Widget<NowPlaying> {
                     .on_left_click(|ctx, _, now_playing, _| {
                         let track = now_playing.item.track().unwrap();
                         if now_playing.library.contains_track(track) {
-                            ctx.submit_command(library::UNSAVE_TRACK.with(track.id))
+                            ctx.submit_command(
+                                track_remove::ASK
+                                    .with(track_remove::TrackRemoval::Library(track.clone())),
+                            )
                         } else {
                             ctx.submit_command(library::SAVE_TRACK.with(track.clone()))
                         }
                     })
                     .padding(theme::grid(1.0))
+                    .link()
+                    .rounded(6.0)
                     .boxed()
                 }
                 false => Box::new(Flex::column()),
             },
         ))
         .padding(theme::grid(1.0))
-        .link()
 }
 
-fn cover_widget(size: f64) -> impl Widget<NowPlaying> {
-    RemoteImage::new(utils::placeholder_widget(), move |np: &NowPlaying, _| {
-        np.cover_image_url(size, size).map(|url| url.into())
+pub(super) fn now_playing_cover(size: f64, radius: f64) -> impl Widget<NowPlaying> {
+    RemoteImage::with_fallbacks(utils::placeholder_widget(), move |np: &NowPlaying, _| {
+        np.cover_image_urls(size)
     })
+    .load_early()
     .fix_size(size, size)
-    .clip(Size::new(size, size).to_rounded_rect(4.0))
-    .on_left_click(|ctx, _, _, _| {
-        ctx.submit_command(SHOW_ARTWORK);
-    })
+    .clip(Size::new(size, size).to_rounded_rect(radius))
+    .on_left_click_when(
+        |item| item.cover_destination().is_some(),
+        |ctx, _, item, _| {
+            if let Some(nav) = item.cover_destination() {
+                ctx.submit_command(cmd::NAVIGATE.with(nav));
+            }
+        },
+    )
+    .context_menu(|_| Menu::empty().entry(MenuItem::new("Открыть обложку").command(SHOW_ARTWORK)))
 }
 
 fn playback_origin_icon(origin: &PlaybackOrigin) -> &'static SvgIcon {
     match origin {
         PlaybackOrigin::Home => &icons::HOME,
         PlaybackOrigin::Library => &icons::HEART,
+        PlaybackOrigin::ArtistTracks(_) => &icons::ARTIST,
         PlaybackOrigin::Album { .. } => &icons::ALBUM,
         PlaybackOrigin::Playlist { .. } => &icons::PLAYLIST,
         PlaybackOrigin::Show { .. } => &icons::PODCAST,
@@ -213,15 +271,6 @@ fn player_widget() -> impl Widget<Playback> {
         )
         .with_default_spacer()
         .with_child(queue_behavior_widget())
-        .with_default_spacer()
-        .with_child(Maybe::or_empty(durations_widget).lens(Playback::now_playing))
-        .with_child(
-            small_button_widget(&icons::MUSIC_NOTE)
-                .align_right()
-                .on_left_click(|ctx, _, _, _| {
-                    ctx.submit_command(TOGGLE_LYRICS);
-                }),
-        )
         .padding(theme::grid(2.0))
 }
 
@@ -240,7 +289,10 @@ fn player_play_pause_widget() -> impl Widget<Playback> {
                 .boxed(),
             PlaybackState::Playing => icons::PAUSE
                 .scale((theme::grid(3.0), theme::grid(3.0)))
+                .with_color(theme::PLAYER_ON_ACCENT)
                 .padding(theme::grid(1.0))
+                .background(theme::PLAYER_ACCENT)
+                .clip(druid::kurbo::Circle::new((20.0, 20.0), 20.0))
                 .link()
                 .circle()
                 .border(theme::GREY_500, 1.0)
@@ -248,7 +300,10 @@ fn player_play_pause_widget() -> impl Widget<Playback> {
                 .boxed(),
             PlaybackState::Paused => icons::PLAY
                 .scale((theme::grid(3.0), theme::grid(3.0)))
+                .with_color(theme::PLAYER_ON_ACCENT)
                 .padding(theme::grid(1.0))
+                .background(theme::PLAYER_ACCENT)
+                .clip(druid::kurbo::Circle::new((20.0, 20.0), 20.0))
                 .link()
                 .circle()
                 .border(theme::GREY_500, 1.0)
@@ -308,297 +363,215 @@ fn faded_button_widget<T: Data>(svg: &SvgIcon) -> impl Widget<T> {
         .rounded(theme::BUTTON_BORDER_RADIUS)
 }
 
-fn durations_widget() -> impl Widget<NowPlaying> {
-    Label::dynamic(|now_playing: &NowPlaying, _| {
-        format!(
-            "{} / {}",
-            utils::as_minutes_and_seconds(now_playing.progress),
-            utils::as_minutes_and_seconds(now_playing.item.duration())
-        )
+fn time_label(total: bool) -> impl Widget<Playback> {
+    Label::dynamic(move |playback: &Playback, _| {
+        playback
+            .now_playing
+            .as_ref()
+            .filter(|_| !playback.dj_speaking)
+            .map(|playing| {
+                let time = if total {
+                    playback.duration()
+                } else {
+                    playback.seek_preview.unwrap_or(playing.progress)
+                };
+                utils::as_minutes_and_seconds(time)
+            })
+            .unwrap_or_default()
     })
+    .with_font(theme::UI_FONT_MONO)
     .with_text_size(theme::TEXT_SIZE_SMALL)
     .with_text_color(theme::PLACEHOLDER_COLOR)
-    .fix_width(theme::grid(8.0))
 }
 
-struct BarLayout<T, I, P> {
+struct BarLayout<T, I, P, V> {
     item: WidgetPod<T, I>,
     player: WidgetPod<T, P>,
+    volume: WidgetPod<T, V>,
 }
 
-impl<T, I, P> BarLayout<T, I, P>
+impl<T, I, P, V> BarLayout<T, I, P, V>
 where
     T: Data,
     I: Widget<T>,
     P: Widget<T>,
+    V: Widget<T>,
 {
-    fn new(item: I, player: P) -> Self {
+    fn new(item: I, player: P, volume: V) -> Self {
         Self {
             item: WidgetPod::new(item),
             player: WidgetPod::new(player),
+            volume: WidgetPod::new(volume),
         }
     }
 }
 
-impl<T, I, P> Widget<T> for BarLayout<T, I, P>
+impl<T, I, P, V> Widget<T> for BarLayout<T, I, P, V>
 where
     T: Data,
     I: Widget<T>,
     P: Widget<T>,
+    V: Widget<T>,
 {
     fn event(&mut self, ctx: &mut EventCtx, event: &Event, data: &mut T, env: &Env) {
         self.item.event(ctx, event, data, env);
         self.player.event(ctx, event, data, env);
+        self.volume.event(ctx, event, data, env);
     }
 
     fn lifecycle(&mut self, ctx: &mut LifeCycleCtx, event: &LifeCycle, data: &T, env: &Env) {
         self.item.lifecycle(ctx, event, data, env);
         self.player.lifecycle(ctx, event, data, env);
+        self.volume.lifecycle(ctx, event, data, env);
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx, _old_data: &T, data: &T, env: &Env) {
         self.item.update(ctx, data, env);
         self.player.update(ctx, data, env);
+        self.volume.update(ctx, data, env);
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx, bc: &BoxConstraints, data: &T, env: &Env) -> Size {
         let max = bc.max();
 
-        const PLAYER_OPTICAL_CENTER: f64 = 60.0 + theme::GRID * 2.0;
-
-        // Layout the player with loose constraints.
-        let player = self.player.layout(ctx, &bc.loosen(), data, env);
-        let player_centered = max.width > player.width * 2.25;
-
-        // Layout the item to the available space.
-        let item_max = if player_centered {
-            Size::new(max.width * 0.5 - PLAYER_OPTICAL_CENTER, max.height)
-        } else {
-            Size::new(max.width - player.width, max.height)
-        };
-        let item = self
-            .item
-            .layout(ctx, &BoxConstraints::new(Size::ZERO, item_max), data, env);
-
-        let total = Size::new(max.width, player.height.max(item.height));
-
-        // Put the item to the top left.
-        self.item.set_origin(ctx, Point::ORIGIN);
-
-        // Put the player either to the center or to the right.
-        let player_pos = if player_centered {
-            Point::new(
-                total.width * 0.5 - PLAYER_OPTICAL_CENTER,
-                total.height * 0.5 - player.height * 0.5,
-            )
-        } else {
-            Point::new(
-                total.width - player.width,
-                total.height * 0.5 - player.height * 0.5,
-            )
-        };
-        self.player.set_origin(ctx, player_pos);
-
-        total
+        let volume = self.volume.layout(ctx, &bc.loosen(), data, env);
+        let volume_x = (max.width - volume.width).max(0.0);
+        let player = self.player.layout(
+            ctx,
+            &BoxConstraints::new(Size::ZERO, Size::new(volume_x, max.height)),
+            data,
+            env,
+        );
+        let player_x = ((max.width - player.width) / 2.0)
+            .min(volume_x - player.width)
+            .max(0.0);
+        let item = self.item.layout(
+            ctx,
+            &BoxConstraints::new(Size::ZERO, Size::new(player_x, max.height)),
+            data,
+            env,
+        );
+        let height = bc
+            .constrain(Size::new(
+                max.width,
+                item.height.max(player.height).max(volume.height),
+            ))
+            .height;
+        self.item
+            .set_origin(ctx, Point::new(0.0, (height - item.height) / 2.0));
+        self.player
+            .set_origin(ctx, Point::new(player_x, (height - player.height) / 2.0));
+        self.volume
+            .set_origin(ctx, Point::new(volume_x, (height - volume.height) / 2.0));
+        Size::new(max.width, height)
     }
 
     fn paint(&mut self, ctx: &mut PaintCtx, data: &T, env: &Env) {
         self.item.paint(ctx, data, env);
         self.player.paint(ctx, data, env);
+        self.volume.paint(ctx, data, env);
     }
 }
 
 struct SeekBar {
-    loudness_path: BezPath,
+    drag_track: Option<psst_core::item_id::ItemId>,
 }
+
+const SEEK_INSET: f64 = 14.0;
 
 impl SeekBar {
     fn new() -> Self {
-        Self {
-            loudness_path: BezPath::new(),
-        }
+        Self { drag_track: None }
+    }
+
+    fn fraction(x: f64, width: f64) -> f64 {
+        ((x - SEEK_INSET) / (width - 2.0 * SEEK_INSET).max(1.0)).clamp(0.0, 1.0)
     }
 }
 
-impl Widget<NowPlaying> for SeekBar {
-    fn event(&mut self, ctx: &mut EventCtx, event: &Event, _data: &mut NowPlaying, _env: &Env) {
+impl Widget<Playback> for SeekBar {
+    fn event(&mut self, ctx: &mut EventCtx, event: &Event, data: &mut Playback, _: &Env) {
+        let current_track = data.now_playing.as_ref().map(|playing| playing.item.id());
+        let duration = data.duration();
+        let seekable = current_track.is_some()
+            && !duration.is_zero()
+            && data.state != PlaybackState::Loading
+            && !data.dj_speaking;
         match event {
-            Event::MouseMove(_) => {
-                ctx.set_cursor(&Cursor::Pointer);
-            }
-            Event::MouseDown(mouse) => {
-                if mouse.button == MouseButton::Left {
-                    ctx.set_active(true);
-                }
-            }
-            Event::MouseUp(mouse)
-                if ctx.is_active() && mouse.button == MouseButton::Left =>
-            {
-                if ctx.is_hot() {
-                    let fraction = mouse.pos.x / ctx.size().width;
-                    ctx.submit_command(cmd::PLAY_SEEK.with(fraction));
-                }
-                ctx.set_active(false);
-            }
-            _ => {}
-        }
-    }
-
-    fn lifecycle(
-        &mut self,
-        ctx: &mut LifeCycleCtx,
-        event: &LifeCycle,
-        _data: &NowPlaying,
-        _env: &Env,
-    ) {
-        match &event {
-            LifeCycle::Size(_bounds) => {
-                // self.loudness_path = compute_loudness_path(bounds, &data);
-            }
-            LifeCycle::HotChanged(_) => {
+            Event::MouseDown(mouse) if seekable && mouse.button == MouseButton::Left => {
+                self.drag_track = current_track;
+                data.seek_preview =
+                    Some(duration.mul_f64(Self::fraction(mouse.pos.x, ctx.size().width)));
+                ctx.set_active(true);
                 ctx.request_paint();
+                ctx.set_handled();
+            }
+            Event::MouseMove(mouse) if seekable => {
+                ctx.set_cursor(&Cursor::Pointer);
+                if ctx.is_active() && self.drag_track == current_track {
+                    data.seek_preview =
+                        Some(duration.mul_f64(Self::fraction(mouse.pos.x, ctx.size().width)));
+                    ctx.request_paint();
+                }
+            }
+            Event::MouseUp(mouse) if ctx.is_active() && mouse.button == MouseButton::Left => {
+                let dragged = self.drag_track.take();
+                data.seek_preview = None;
+                ctx.set_active(false);
+                ctx.request_paint();
+                if seekable && dragged == current_track {
+                    ctx.submit_command(
+                        cmd::PLAY_SEEK.with(Self::fraction(mouse.pos.x, ctx.size().width)),
+                    );
+                }
+                ctx.set_handled();
             }
             _ => {}
         }
     }
 
-    fn update(
-        &mut self,
-        ctx: &mut UpdateCtx,
-        old_data: &NowPlaying,
-        data: &NowPlaying,
-        _env: &Env,
-    ) {
-        if !old_data.same(data) {
+    fn lifecycle(&mut self, ctx: &mut LifeCycleCtx, event: &LifeCycle, _: &Playback, _: &Env) {
+        if matches!(event, LifeCycle::HotChanged(_)) {
             ctx.request_paint();
         }
     }
 
-    fn layout(
-        &mut self,
-        _ctx: &mut LayoutCtx,
-        bc: &BoxConstraints,
-        _data: &NowPlaying,
-        _env: &Env,
-    ) -> Size {
-        Size::new(bc.max().width, theme::grid(1.0))
-    }
-
-    fn paint(&mut self, ctx: &mut PaintCtx, data: &NowPlaying, env: &Env) {
-        if self.loudness_path.is_empty() {
-            paint_progress_bar(ctx, data, env)
-        } else {
-            paint_audio_analysis(ctx, data, &self.loudness_path, env)
-        }
-    }
-}
-
-fn _compute_loudness_path_from_analysis(
-    bounds: &Size,
-    total_duration: &Duration,
-    analysis: &AudioAnalysis,
-) -> BezPath {
-    let (loudness_min, loudness_max) = analysis
-        .segments
-        .iter()
-        .map(|s| s.loudness_max)
-        .minmax()
-        .into_option()
-        .unwrap_or((0.0, 0.0));
-    let total_loudness = loudness_max - loudness_min;
-
-    let mut path = BezPath::new();
-
-    // We start in the middle of the vertical space and first draw the upper half of
-    // the curve, then take what we have drawn, flip the y-axis and append it
-    // underneath.
-    let origin_y = bounds.height / 2.0;
-
-    // Start at the origin.
-    path.move_to((0.0, origin_y));
-
-    // Because the size of the seekbar is quite small, but the number of the
-    // segments can be large, we down-sample the loudness spectrum in a very
-    // primitive way and only add a vertex after crossing `WIDTH_PRECISION` of
-    // pixels horizontally.
-    const WIDTH_PRECISION: f64 = 2.0;
-    let mut last_width = 0.0;
-
-    for seg in &analysis.segments {
-        let time = seg.interval.start.as_secs_f64() + seg.loudness_max_time;
-        let tfrac = time / total_duration.as_secs_f64();
-        let width = bounds.width * tfrac;
-
-        let loud = seg.loudness_max - loudness_min;
-        let lfrac = loud / total_loudness;
-        let height = bounds.height * lfrac;
-
-        if width - last_width >= WIDTH_PRECISION {
-            // Down-scale the height, because we will be drawing also the inverted half.
-            path.line_to((width, origin_y - height / 2.0));
-
-            // Save the X-coordinate of this vertex.
-            last_width = width;
+    fn update(&mut self, ctx: &mut UpdateCtx, old: &Playback, data: &Playback, _: &Env) {
+        if old.state != data.state
+            || old.dj_speaking != data.dj_speaking
+            || !old.now_playing.same(&data.now_playing)
+            || old.engine_duration != data.engine_duration
+            || old.seek_preview != data.seek_preview
+            || ctx.env_changed()
+        {
+            ctx.request_paint();
         }
     }
 
-    // Land back at the vertical origin.
-    path.line_to((bounds.width, origin_y));
+    fn layout(&mut self, _: &mut LayoutCtx, bc: &BoxConstraints, _: &Playback, _: &Env) -> Size {
+        bc.constrain(Size::new(bc.max().width, 24.0))
+    }
 
-    // Flip the y-axis, translate just under the origin, and append.
-    let mut inverted_path = path.clone();
-    let inversion_tx = Affine::FLIP_Y * Affine::translate((0.0, -bounds.height));
-    inverted_path.apply_affine(inversion_tx);
-    path.extend(inverted_path);
-
-    path
-}
-
-fn paint_audio_analysis(ctx: &mut PaintCtx, data: &NowPlaying, path: &BezPath, env: &Env) {
-    let bounds = ctx.size();
-
-    let elapsed_time = data.progress.as_secs_f64();
-    let total_time = data.item.duration().as_secs_f64();
-    let elapsed_frac = elapsed_time / total_time;
-    let elapsed_width = bounds.width * elapsed_frac;
-    let elapsed = Size::new(elapsed_width, bounds.height).to_rect();
-
-    let (elapsed_color, remaining_color) = if ctx.is_hot() {
-        (env.get(theme::GREY_200), env.get(theme::GREY_500))
-    } else {
-        (env.get(theme::GREY_300), env.get(theme::GREY_600))
-    };
-
-    ctx.with_save(|ctx| {
-        ctx.fill(path, &remaining_color);
-        ctx.clip(elapsed);
-        ctx.fill(path, &elapsed_color);
-    });
-}
-
-fn paint_progress_bar(ctx: &mut PaintCtx, data: &NowPlaying, env: &Env) {
-    let elapsed_time = data.progress.as_secs_f64();
-    let total_time = data.item.duration().as_secs_f64();
-
-    let (elapsed_color, remaining_color) = if ctx.is_hot() {
-        (env.get(theme::GREY_200), env.get(theme::GREY_500))
-    } else {
-        (env.get(theme::GREY_300), env.get(theme::GREY_600))
-    };
-    let bounds = ctx.size();
-
-    let elapsed_frac = elapsed_time / total_time;
-    let elapsed_width = bounds.width * elapsed_frac;
-    let remaining_width = bounds.width - elapsed_width;
-    let elapsed = Size::new(elapsed_width, bounds.height).round();
-    let remaining = Size::new(remaining_width, bounds.height).round();
-
-    ctx.fill(
-        Rect::from_origin_size(Point::ORIGIN, elapsed),
-        &elapsed_color,
-    );
-    ctx.fill(
-        Rect::from_origin_size(Point::new(elapsed.width, 0.0), remaining),
-        &remaining_color,
-    );
+    fn paint(&mut self, ctx: &mut PaintCtx, data: &Playback, env: &Env) {
+        let bounds = ctx.size();
+        let width = (bounds.width - 2.0 * SEEK_INSET).max(0.0);
+        let y = bounds.height / 2.0;
+        let fraction = (|| {
+            let item = data.now_playing.as_ref()?;
+            let duration = data.duration().as_secs_f64();
+            let position = data.seek_preview.unwrap_or(item.progress).as_secs_f64();
+            (duration > 0.0).then(|| (position / duration).clamp(0.0, 1.0))
+        })();
+        let rail = Rect::from_origin_size((SEEK_INSET, y - 3.0), (width, 6.0));
+        ctx.fill(rail.to_rounded_rect(3.0), &env.get(theme::GREY_500));
+        if let Some(fraction) = fraction.filter(|_| !data.dj_speaking) {
+            let elapsed = Rect::new(rail.x0, rail.y0, rail.x0 + width * fraction, rail.y1);
+            let fill = env.get(theme::PLAYER_ACCENT);
+            ctx.fill(elapsed.to_rounded_rect(3.0), &fill);
+            if ctx.is_hot() || data.seek_preview.is_some() {
+                let thumb = druid::kurbo::Circle::new((SEEK_INSET + elapsed.width(), y), 6.0);
+                ctx.fill(thumb, &fill);
+            }
+        }
+    }
 }

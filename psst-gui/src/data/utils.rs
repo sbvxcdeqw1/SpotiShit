@@ -76,6 +76,19 @@ impl Image {
             .find(|img| !img.fits(width, height))
             .or_else(|| images.back())
     }
+
+    pub fn cover_urls(images: &Vector<Self>, size: f64) -> Vec<Arc<str>> {
+        let Some(preferred) = Self::at_least_of_size(images, size, size) else {
+            return Vec::new();
+        };
+        let mut urls = vec![preferred.url.clone()];
+        for image in images.iter().rev() {
+            if !urls.contains(&image.url) {
+                urls.push(image.url.clone());
+            }
+        }
+        urls
+    }
 }
 
 pub fn default_str() -> Arc<str> {

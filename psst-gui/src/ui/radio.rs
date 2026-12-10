@@ -61,7 +61,7 @@ fn seed_widget() -> impl Widget<Arc<Track>> {
     .fix_size(size, size)
     .clip(Size::new(size, size).to_rounded_rect(4.0));
 
-    let caption = Label::new("Based on")
+    let caption = Label::new("На основе")
         .with_text_size(theme::TEXT_SIZE_SMALL)
         .with_text_color(theme::PLACEHOLDER_COLOR);
 

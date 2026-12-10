@@ -102,7 +102,10 @@ fn play_item(
         }
     });
 
-    for event in player.receiver() {
+    while let Some(event) = player.next_event() {
+        if let PlayerEvent::LoadFailed { error, .. } = &event {
+            log::error!("{error}");
+        }
         player.handle(event);
     }
     output.sink().close();

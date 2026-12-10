@@ -12,7 +12,7 @@ use druid::{
 use crate::{
     cmd,
     data::{
-        CommonCtx, FindQuery, MatchFindQuery, Playable, PlaybackOrigin,
+        ArtistTracks, CommonCtx, FindQuery, MatchFindQuery, Playable, PlaybackOrigin,
         PlaybackPayload, PlaylistTracks, SavedTracks, SearchResults, ShowEpisodes, SongRadio,
         Track, WithCtx,
     },
@@ -52,7 +52,7 @@ where
 
 fn playable_widget(display: Display) -> impl Widget<PlayRow<Playable>> {
     ViewSwitcher::new(
-        |row: &PlayRow<Playable>, _| mem::discriminant(&row.item),
+        |row: &PlayRow<Playable>, _| (mem::discriminant(&row.item), row.item.id().id),
         move |_, row: &PlayRow<Playable>, _| match row.item.clone() {
             // TODO: Do the lenses some other way.
             Playable::Track(track) => track::playable_widget(&track, display.track)
@@ -202,6 +202,22 @@ impl PlayableIter for SearchResults {
     }
 }
 
+impl PlayableIter for ArtistTracks {
+    fn origin(&self) -> PlaybackOrigin {
+        PlaybackOrigin::ArtistTracks(self.artist.clone())
+    }
+
+    fn for_each(&self, mut cb: impl FnMut(Playable, usize)) {
+        for (position, track) in self.tracks.iter().enumerate() {
+            cb(Playable::Track(track.clone()), position);
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.tracks.len()
+    }
+}
+
 impl PlayableIter for SongRadio {
     fn origin(&self) -> PlaybackOrigin {
         PlaybackOrigin::SongRadio(self.seed)
@@ -293,12 +309,15 @@ where
         match event {
             Event::Notification(note) => {
                 if let Some(position) = note.get(cmd::PLAY) {
-                    // Leave unplayable tracks out of the queue, and ignore the click
-                    // completely if it landed on one of them.
+                    // Leave unplayable tracks out of the queue and report a failed selection.
                     let mut items = Vector::new();
                     let mut start = None;
+                    let mut unavailable = None;
                     data.data.for_each(|item, item_position| {
                         if data.ctx.is_unplayable(&item) {
+                            if item_position == *position {
+                                unavailable = Some(item.name().clone());
+                            }
                             return;
                         }
                         if item_position == *position {
@@ -312,7 +331,13 @@ where
                             origin: data.data.origin(),
                             position,
                         };
-                        ctx.submit_command(cmd::PLAY_TRACKS.with(payload));
+                        ctx.submit_command(cmd::PLAY_TRACKS.with(payload).to(cmd::WIDGET_PLAYBACK));
+                    } else if let Some(name) = unavailable {
+                        ctx.submit_command(
+                            cmd::PLAYBACK_LOAD_FAILED
+                                .with(format!("“{name}” is unavailable for playback."))
+                                .to(cmd::WIDGET_PLAYBACK),
+                        );
                     }
                     ctx.set_handled();
                 }

@@ -1,9 +1,9 @@
 use directories::UserDirs;
 use druid::{
-    commands, AppDelegate, Application, Command, DelegateCtx, Env, Event, Handled, Target,
-    WindowDesc, WindowId,
+    commands, AppDelegate, Application, Command, DelegateCtx, Env, Event, Handled, ImageBuf,
+    Selector, Target, WindowDesc, WindowId,
 };
-use std::fs;
+use std::{collections::HashMap, fs, sync::Arc};
 use threadpool::ThreadPool;
 
 use crate::ui::playlist::{
@@ -13,31 +13,35 @@ use crate::ui::theme;
 use crate::ui::DOWNLOAD_ARTWORK;
 use crate::{
     cmd,
-    data::{AppState, Config},
+    data::{AppState, Config, Nav},
     ui,
     webapi::WebApi,
     widget::remote_image,
 };
+
+const IMAGE_LOADED: Selector<(Arc<str>, Option<ImageBuf>)> = Selector::new("delegate.image-loaded");
 
 pub struct Delegate {
     main_window: Option<WindowId>,
     preferences_window: Option<WindowId>,
     credits_window: Option<WindowId>,
     artwork_window: Option<WindowId>,
-    image_pool: ThreadPool,
+    image_pool: Option<ThreadPool>,
+    pending_images: HashMap<Arc<str>, Vec<Target>>,
+    #[cfg(not(windows))]
     size_updated: bool,
 }
 
 impl Delegate {
     pub fn new() -> Self {
-        const MAX_IMAGE_THREADS: usize = 32;
-
         Self {
             main_window: None,
             preferences_window: None,
             credits_window: None,
             artwork_window: None,
-            image_pool: ThreadPool::with_name("image_loading".into(), MAX_IMAGE_THREADS),
+            image_pool: None,
+            pending_images: HashMap::new(),
+            #[cfg(not(windows))]
             size_updated: false,
         }
     }
@@ -83,10 +87,6 @@ impl Delegate {
         Self::show_or_create_window(&mut self.preferences_window, ui::account_setup_window, ctx);
     }
 
-    fn show_preferences(&mut self, ctx: &mut DelegateCtx) {
-        Self::show_or_create_window(&mut self.preferences_window, ui::preferences_window, ctx);
-    }
-
     fn close_all_windows(&mut self, ctx: &mut DelegateCtx) {
         ctx.submit_command(commands::CLOSE_ALL_WINDOWS);
         self.main_window = None;
@@ -114,7 +114,7 @@ impl Delegate {
             }
             None => {
                 let window = WindowDesc::new(ui::credits::credits_widget())
-                    .title("Track Credits")
+                    .title("Участники записи")
                     .window_size((theme::grid(50.0), theme::grid(55.0)))
                     .resizable(false);
                 let window_id = window.id;
@@ -156,7 +156,11 @@ impl AppDelegate<AppState> for Delegate {
             self.show_account_setup(ctx);
             Handled::Yes
         } else if cmd.is(commands::SHOW_PREFERENCES) {
-            self.show_preferences(ctx);
+            if let Some(window) = self.main_window {
+                ctx.submit_command(cmd::NAVIGATE.with(Nav::Preferences).to(window));
+            } else {
+                self.show_account_setup(ctx);
+            }
             Handled::Yes
         } else if cmd.is(cmd::CLOSE_ALL_WINDOWS) {
             self.close_all_windows(ctx);
@@ -190,7 +194,7 @@ impl AppDelegate<AppState> for Delegate {
             }
             data.config.save();
             Handled::Yes
-        } else if let Handled::Yes = self.command_image(ctx, target, cmd, data) {
+        } else if let Handled::Yes = self.command_image(ctx, target, cmd) {
             Handled::Yes
         } else if let Some(link) = cmd.get(UNFOLLOW_PLAYLIST_CONFIRM) {
             ctx.submit_command(UNFOLLOW_PLAYLIST.with(link.clone()));
@@ -199,6 +203,7 @@ impl AppDelegate<AppState> for Delegate {
             ctx.submit_command(RENAME_PLAYLIST.with(link.clone()));
             Handled::Yes
         } else if cmd.is(cmd::QUIT_APP_WITH_SAVE) {
+            data.save_playback();
             ctx.submit_command(commands::QUIT_APP);
             Handled::Yes
         } else if cmd.is(commands::QUIT_APP) {
@@ -250,14 +255,7 @@ impl AppDelegate<AppState> for Delegate {
             data.preferences.auth.clear();
         }
         if self.main_window == Some(id) {
-            data.config.volume = data.playback.volume;
-            data.config.last_position = data
-                .playback
-                .now_playing
-                .as_ref()
-                .map(|now_playing| now_playing.progress)
-                .unwrap_or_default();
-            data.config.save();
+            data.save_playback();
             ctx.submit_command(commands::CLOSE_ALL_WINDOWS);
             ctx.submit_command(commands::QUIT_APP);
         }
@@ -271,15 +269,16 @@ impl AppDelegate<AppState> for Delegate {
         ctx: &mut DelegateCtx,
         window_id: WindowId,
         event: Event,
-        data: &mut AppState,
+        _data: &mut AppState,
         _env: &Env,
     ) -> Option<Event> {
         if self.main_window == Some(window_id) {
+            #[cfg(not(windows))]
             if let Event::WindowSize(size) = event {
                 if !self.size_updated {
                     self.size_updated = true;
                 } else {
-                    data.config.window_size = size;
+                    _data.config.window_size = size;
                 }
             }
         } else if [
@@ -301,39 +300,62 @@ impl AppDelegate<AppState> for Delegate {
 }
 
 impl Delegate {
-    fn command_image(
-        &mut self,
-        ctx: &mut DelegateCtx,
-        target: Target,
-        cmd: &Command,
-        _data: &mut AppState,
-    ) -> Handled {
-        if let Some(location) = cmd.get(remote_image::REQUEST_DATA).cloned() {
-            let sink = ctx.get_external_handle();
-            if let Some(image_buf) = WebApi::global().get_cached_image(&location) {
+    fn command_image(&mut self, ctx: &mut DelegateCtx, target: Target, cmd: &Command) -> Handled {
+        if let Some((location, image)) = cmd.get(IMAGE_LOADED) {
+            if let Some(targets) = self.pending_images.remove(location) {
+                for target in targets {
+                    ctx.submit_command(
+                        remote_image::PROVIDE_DATA
+                            .with(remote_image::ImagePayload {
+                                location: location.clone(),
+                                image_buf: image.clone(),
+                            })
+                            .to(target),
+                    );
+                }
+            }
+            return Handled::Yes;
+        }
+
+        let is_prefetch = cmd.is(remote_image::PREFETCH_DATA);
+        if let Some(location) = cmd
+            .get(remote_image::REQUEST_DATA)
+            .or_else(|| cmd.get(remote_image::PREFETCH_DATA))
+            .cloned()
+        {
+            if let Some(targets) = self.pending_images.get_mut(&location) {
+                if !is_prefetch && !targets.contains(&target) {
+                    targets.push(target);
+                }
+            } else if let Some(image_buf) = WebApi::global().get_cached_image(&location) {
                 let payload = remote_image::ImagePayload {
                     location,
-                    image_buf,
+                    image_buf: Some(image_buf),
                 };
-                sink.submit_command(remote_image::PROVIDE_DATA, payload, target)
-                    .unwrap();
+                if !is_prefetch {
+                    ctx.submit_command(remote_image::PROVIDE_DATA.with(payload).to(target));
+                }
             } else {
-                self.image_pool.execute(move || {
-                    let result = WebApi::global().get_image(location.clone());
-                    match result {
-                        Ok(image_buf) => {
-                            let payload = remote_image::ImagePayload {
-                                location,
-                                image_buf,
-                            };
-                            sink.submit_command(remote_image::PROVIDE_DATA, payload, target)
-                                .unwrap();
-                        }
-                        Err(err) => {
-                            log::warn!("failed to fetch image: {err}")
-                        }
-                    }
-                });
+                let targets = if is_prefetch {
+                    Vec::new()
+                } else {
+                    vec![target]
+                };
+                self.pending_images.insert(location.clone(), targets);
+                let sink = ctx.get_external_handle();
+                self.image_pool
+                    .get_or_insert_with(|| ThreadPool::with_name("image_loading".into(), 8))
+                    .execute(move || {
+                        let image = match WebApi::global().get_image(location.clone()) {
+                            Ok(image) => Some(image),
+                            Err(err) => {
+                                log::warn!("failed to fetch image: {err}");
+                                None
+                            }
+                        };
+                        let _ =
+                            sink.submit_command(IMAGE_LOADED, (location, image), Target::Global);
+                    });
             }
             Handled::Yes
         } else {

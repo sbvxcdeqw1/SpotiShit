@@ -10,6 +10,7 @@ use crate::data::{user::PublicUser, Image, Promise, Track, TrackId};
 pub struct PlaylistDetail {
     pub playlist: Promise<Playlist, PlaylistLink>,
     pub tracks: Promise<PlaylistTracks, PlaylistLink>,
+    pub request_id: u64,
 }
 
 #[derive(Clone, Debug, Data, Lens, Deserialize)]

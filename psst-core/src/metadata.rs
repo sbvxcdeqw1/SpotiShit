@@ -7,8 +7,51 @@ use crate::{
     session::SessionService,
 };
 
-use librespot_protocol::metadata::restriction::Country_restriction;
 use librespot_protocol::metadata::{AudioFile, Episode, Restriction, Track};
+use librespot_protocol::{
+    canvaz::{entity_canvaz_response::Canvaz, Type as CanvasType},
+    metadata::restriction::Country_restriction,
+};
+use protobuf::{well_known_types::empty::Empty, CodedOutputStream, Message, UnknownValueRef};
+
+pub fn canvas_request(track_uri: &str) -> Result<Vec<u8>, Error> {
+    let mut entity = Vec::new();
+    {
+        let mut output = CodedOutputStream::vec(&mut entity);
+        output.write_string(1, track_uri)?;
+        output.flush()?;
+    }
+    let mut request = Vec::new();
+    {
+        let mut output = CodedOutputStream::vec(&mut request);
+        output.write_bytes(1, &entity)?;
+        output.flush()?;
+    }
+    Ok(request)
+}
+
+pub fn canvas_video_url(response: &[u8], track_uri: &str) -> Result<Option<String>, Error> {
+    // The response contains repeated Canvas messages in field one.
+    let envelope = Empty::parse_from_bytes(response)?;
+    for (field, value) in envelope.special_fields.unknown_fields().iter() {
+        let (1, UnknownValueRef::LengthDelimited(bytes)) = (field, value) else {
+            continue;
+        };
+        let canvas = Canvaz::parse_from_bytes(bytes)?;
+        if canvas.entity_uri == track_uri
+            && matches!(
+                canvas.type_.enum_value(),
+                Ok(CanvasType::VIDEO
+                    | CanvasType::VIDEO_LOOPING
+                    | CanvasType::VIDEO_LOOPING_RANDOM)
+            )
+            && !canvas.url.is_empty()
+        {
+            return Ok(Some(canvas.url));
+        }
+    }
+    Ok(None)
+}
 
 pub trait Fetch: protobuf::Message {
     fn uri(id: ItemId) -> String;

@@ -4,7 +4,10 @@ pub mod queue;
 mod storage;
 mod worker;
 
-use std::{mem, thread, thread::JoinHandle, time::Duration};
+use std::{
+    mem, thread,
+    time::{Duration, Instant},
+};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 
@@ -25,6 +28,7 @@ use self::{
 
 const PREVIOUS_TRACK_THRESHOLD: Duration = Duration::from_secs(3);
 const STOP_AFTER_CONSECUTIVE_LOADING_FAILURES: usize = 3;
+const TRACK_LOAD_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone)]
 pub struct PlaybackConfig {
@@ -54,6 +58,7 @@ pub struct Player {
     audio_output_sink: DefaultAudioSink,
     playback_mgr: PlaybackManager,
     consecutive_loading_failures: usize,
+    load_request: u64,
 }
 
 impl Player {
@@ -78,6 +83,7 @@ impl Player {
             preload: PreloadState::None,
             queue: Queue::new(),
             consecutive_loading_failures: 0,
+            load_request: 0,
         }
     }
 
@@ -85,21 +91,54 @@ impl Player {
         self.sender.clone()
     }
 
-    pub fn receiver(&self) -> Receiver<PlayerEvent> {
-        self.receiver.clone()
+    pub fn next_event(&self) -> Option<PlayerEvent> {
+        if let PlayerState::Loading {
+            request, deadline, ..
+        } = self.state
+        {
+            if Instant::now() >= deadline {
+                return Some(PlayerEvent::LoadTimedOut { request });
+            }
+            match self.receiver.recv_deadline(deadline) {
+                Ok(event) => Some(event),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    Some(PlayerEvent::LoadTimedOut { request })
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => None,
+            }
+        } else {
+            self.receiver.recv().ok()
+        }
     }
 
     pub fn handle(&mut self, event: PlayerEvent) {
         match event {
             PlayerEvent::Command(cmd) => self.handle_command(cmd),
-            PlayerEvent::Loaded { item, result } => self.handle_loaded(item, result),
-            PlayerEvent::Preloaded { item, result } => self.handle_preloaded(item, result),
+            PlayerEvent::Loaded { request, result } => self.handle_loaded(request, result),
+            PlayerEvent::Preloaded { request, result } => self.handle_preloaded(request, result),
+            PlayerEvent::LoadTimedOut { request } => {
+                if let PlayerState::Loading {
+                    request: active,
+                    item,
+                    ..
+                } = self.state
+                {
+                    if request == active {
+                        let _ = self.sender.send(PlayerEvent::LoadFailed {
+                            item,
+                            error: Error::PlaybackLoadTimeout,
+                        });
+                        self.stop();
+                    }
+                }
+            }
             PlayerEvent::Position { position, path } => self.handle_position(position, path),
             PlayerEvent::EndOfTrack => self.handle_end_of_track(),
             PlayerEvent::Loading { .. }
             | PlayerEvent::Playing { .. }
             | PlayerEvent::Pausing { .. }
             | PlayerEvent::Resuming { .. }
+            | PlayerEvent::LoadFailed { .. }
             | PlayerEvent::Stopped
             | PlayerEvent::Blocked { .. } => {}
         };
@@ -124,12 +163,13 @@ impl Player {
         }
     }
 
-    fn handle_loaded(&mut self, item: PlaybackItem, result: Result<LoadedPlaybackItem, Error>) {
+    fn handle_loaded(&mut self, request: u64, result: Result<LoadedPlaybackItem, Error>) {
         match self.state {
             PlayerState::Loading {
-                item: requested_item,
+                item,
+                request: active,
                 ..
-            } if item == requested_item => match result {
+            } if request == active => match result {
                 Ok(loaded_item) => {
                     self.consecutive_loading_failures = 0;
                     self.play_loaded(loaded_item);
@@ -137,14 +177,16 @@ impl Player {
                 Err(err) => {
                     self.consecutive_loading_failures += 1;
                     // A refused audio key would fail every following track too.
-                    if !matches!(err, Error::AudioKeyRejected)
+                    let skip = !matches!(err, Error::AudioKeyRejected | Error::PlaybackLoadTimeout)
                         && self.consecutive_loading_failures
-                            < STOP_AFTER_CONSECUTIVE_LOADING_FAILURES
-                    {
-                        log::error!("skipping, error while loading: {err}");
+                            < STOP_AFTER_CONSECUTIVE_LOADING_FAILURES;
+                    log::error!("error while loading: {err}");
+                    let _ = self
+                        .sender
+                        .send(PlayerEvent::LoadFailed { item, error: err });
+                    if skip {
                         self.next();
                     } else {
-                        log::error!("stopping, error while loading: {err}");
                         self.stop();
                     }
                 }
@@ -155,12 +197,12 @@ impl Player {
         }
     }
 
-    fn handle_preloaded(&mut self, item: PlaybackItem, result: Result<LoadedPlaybackItem, Error>) {
+    fn handle_preloaded(&mut self, request: u64, result: Result<LoadedPlaybackItem, Error>) {
         match self.preload {
             PreloadState::Preloading {
-                item: requested_item,
-                ..
-            } if item == requested_item => match result {
+                item,
+                request: active,
+            } if request == active => match result {
                 Ok(loaded_item) => {
                     log::info!("preloaded audio file");
                     self.preload = PreloadState::Preloaded { item, loaded_item };
@@ -176,7 +218,7 @@ impl Player {
                 // We are not preloading this item, but because we sometimes extract the
                 // preloading thread and use it for loading, let's check if the item is not
                 // being loaded now.
-                self.handle_loaded(item, result);
+                self.handle_loaded(request, result);
             }
         }
     }
@@ -223,7 +265,7 @@ impl Player {
         self.audio_output_sink.stop();
 
         // Check if the item is already in the preloader state.
-        let loading_handle = match mem::replace(&mut self.preload, PreloadState::None) {
+        let request = match mem::replace(&mut self.preload, PreloadState::None) {
             PreloadState::Preloaded {
                 item: preloaded_item,
                 loaded_item,
@@ -235,15 +277,17 @@ impl Player {
 
             PreloadState::Preloading {
                 item: preloaded_item,
-                loading_handle,
+                request,
             } if preloaded_item == item => {
                 // This item is being preloaded. Take it out of the preloader state.
-                loading_handle
+                request
             }
 
             preloading_other_file_or_none => {
                 self.preload = preloading_other_file_or_none;
                 // Item is not preloaded yet, load it in a background thread.
+                self.load_request = self.load_request.wrapping_add(1);
+                let request = self.load_request;
                 thread::spawn({
                     let sender = self.sender.clone();
                     let session = self.session.clone();
@@ -252,16 +296,18 @@ impl Player {
                     let config = self.config.clone();
                     move || {
                         let result = item.load(&session, cdn, cache, &config);
-                        sender.send(PlayerEvent::Loaded { item, result }).unwrap();
+                        let _ = sender.send(PlayerEvent::Loaded { request, result });
                     }
-                })
+                });
+                request
             }
         };
 
         self.sender.send(PlayerEvent::Loading { item }).unwrap();
         self.state = PlayerState::Loading {
             item,
-            _loading_handle: loading_handle,
+            request,
+            deadline: Instant::now() + TRACK_LOAD_TIMEOUT,
         };
     }
 
@@ -269,7 +315,9 @@ impl Player {
         if self.is_in_preload(item) {
             return;
         }
-        let loading_handle = thread::spawn({
+        self.load_request = self.load_request.wrapping_add(1);
+        let request = self.load_request;
+        thread::spawn({
             let sender = self.sender.clone();
             let session = self.session.clone();
             let cdn = self.cdn.clone();
@@ -277,15 +325,10 @@ impl Player {
             let config = self.config.clone();
             move || {
                 let result = item.load(&session, cdn, cache, &config);
-                sender
-                    .send(PlayerEvent::Preloaded { item, result })
-                    .unwrap();
+                let _ = sender.send(PlayerEvent::Preloaded { request, result });
             }
         });
-        self.preload = PreloadState::Preloading {
-            item,
-            loading_handle,
-        };
+        self.preload = PreloadState::Preloading { item, request };
     }
 
     fn set_volume(&mut self, volume: f64) {
@@ -313,9 +356,7 @@ impl Player {
                     .unwrap();
                 self.state = PlayerState::Paused { path, position };
             }
-            _ => {
-                log::warn!("invalid state transition");
-            }
+            state => self.state = state,
         }
     }
 
@@ -329,9 +370,7 @@ impl Player {
                     .unwrap();
                 self.state = PlayerState::Playing { path, position };
             }
-            _ => {
-                log::warn!("invalid state transition");
-            }
+            state => self.state = state,
         }
     }
 
@@ -346,7 +385,7 @@ impl Player {
     }
 
     fn previous(&mut self) {
-        if self.is_near_playback_start() {
+        if matches!(self.state, PlayerState::Loading { .. }) || self.is_near_playback_start() {
             self.queue.skip_to_previous();
             if let Some(&item) = self.queue.get_current() {
                 self.load_and_play(item);
@@ -371,6 +410,7 @@ impl Player {
         self.sender.send(PlayerEvent::Stopped).unwrap();
         self.audio_output_sink.stop();
         self.state = PlayerState::Stopped;
+        self.preload = PreloadState::None;
         self.queue.clear();
         self.consecutive_loading_failures = 0;
     }
@@ -445,14 +485,21 @@ pub enum PlayerEvent {
     /// Track loading either succeeded or failed.  `Playing` follows in case of
     /// success.
     Loaded {
-        item: PlaybackItem,
+        request: u64,
         result: Result<LoadedPlaybackItem, Error>,
     },
     /// Next item in queue has been either successfully preloaded or failed to
     /// preload.
     Preloaded {
-        item: PlaybackItem,
+        request: u64,
         result: Result<LoadedPlaybackItem, Error>,
+    },
+    LoadTimedOut {
+        request: u64,
+    },
+    LoadFailed {
+        item: PlaybackItem,
+        error: Error,
     },
     /// Player has started playing new track.  `Position` events will follow.
     Playing {
@@ -489,7 +536,8 @@ pub enum PlayerEvent {
 enum PlayerState {
     Loading {
         item: PlaybackItem,
-        _loading_handle: JoinHandle<()>,
+        request: u64,
+        deadline: Instant,
     },
     Playing {
         path: MediaPath,
@@ -506,7 +554,7 @@ enum PlayerState {
 enum PreloadState {
     Preloading {
         item: PlaybackItem,
-        loading_handle: JoinHandle<()>,
+        request: u64,
     },
     Preloaded {
         item: PlaybackItem,

@@ -97,13 +97,16 @@ pub fn episode_menu(episode: &Episode, _library: &Arc<Library>) -> Menu<AppState
     let mut menu = Menu::empty();
 
     menu = menu.entry(
-        MenuItem::new(LocalizedString::new("menu-item-show-show").with_placeholder("Go to Show"))
-            .command(cmd::NAVIGATE.with(Nav::ShowDetail(episode.show.clone()))),
+        MenuItem::new(
+            LocalizedString::new("menu-item-show-show").with_placeholder("Перейти к подкасту"),
+        )
+        .command(cmd::NAVIGATE.with(Nav::ShowDetail(episode.show.clone()))),
     );
 
     menu = menu.entry(
         MenuItem::new(
-            LocalizedString::new("menu-item-copy-link").with_placeholder("Copy Link to Episode"),
+            LocalizedString::new("menu-item-copy-link")
+                .with_placeholder("Скопировать ссылку на выпуск"),
         )
         .command(cmd::COPY.with(episode.url())),
     );

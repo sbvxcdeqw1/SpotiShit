@@ -1,9 +1,17 @@
-use std::{cell::RefCell, cmp::Ordering, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    cmp::Ordering,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
+};
 
 use druid::{
     im::Vector,
     widget::{Button, Either, Flex, Label, LensWrap, LineBreaking, List, TextBox},
-    Insets, Lens, LensExt, LocalizedString, Menu, MenuItem, Selector, Size, UnitPoint, Widget,
+    Command, Insets, Lens, LensExt, LocalizedString, Menu, MenuItem, Selector, Size, Widget,
     WidgetExt, WindowDesc,
 };
 use itertools::Itertools;
@@ -24,7 +32,7 @@ use crate::{
 use super::{playable, theme, track, utils};
 
 pub const LOAD_LIST: Selector = Selector::new("app.playlist.load-list");
-pub const LOAD_DETAIL: Selector<(PlaylistLink, AppState)> =
+const LOAD_DETAIL: Selector<(PlaylistLink, SortCriteria, SortOrder, u64)> =
     Selector::new("app.playlist.load-detail");
 pub const ADD_TRACK: Selector<PlaylistAddTrack> = Selector::new("app.playlist.add-track");
 pub const REMOVE_TRACK: Selector<PlaylistRemoveTrack> = Selector::new("app.playlist.remove-track");
@@ -42,6 +50,16 @@ const SHOW_RENAME_PLAYLIST_CONFIRM: Selector<PlaylistLink> =
     Selector::new("app.playlist.show-rename");
 const SHOW_UNFOLLOW_PLAYLIST_CONFIRM: Selector<UnfollowPlaylist> =
     Selector::new("app.playlist.show-unfollow-confirm");
+
+pub fn load_detail(link: PlaylistLink, data: &AppState) -> Command {
+    static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+    LOAD_DETAIL.with((
+        link,
+        data.config.sort_criteria,
+        data.config.sort_order,
+        REQUEST_ID.fetch_add(1, Relaxed),
+    ))
+}
 
 pub fn list_widget() -> impl Widget<AppState> {
     Async::new(
@@ -89,14 +107,18 @@ pub fn list_widget() -> impl Widget<AppState> {
                     .ok_or_else(|| Error::WebApiError("Item doesn't have URI".to_string()))?,
             )
         },
-        |_, data, d| {
-            data.with_library_mut(|library| library.increment_playlist_track_count(&d.link))
-        },
-        |_, data, (_, r)| {
+        |_, _, _| {},
+        |ctx, data, (request, r)| {
             if let Err(err) = r {
                 data.error_alert(err);
             } else {
-                data.info_alert("Added to playlist.");
+                data.with_library_mut(|library| {
+                    library.increment_playlist_track_count(&request.link)
+                });
+                data.info_alert("Добавлено в плейлист.");
+                if matches!(&data.nav, Nav::PlaylistDetail(link) if link.id == request.link.id) {
+                    ctx.submit_command(load_detail(request.link, data));
+                }
             }
         },
     )
@@ -108,7 +130,7 @@ pub fn list_widget() -> impl Widget<AppState> {
             if let Err(err) = r {
                 data.error_alert(err);
             } else {
-                data.info_alert("Playlist removed from library.");
+                data.info_alert("Плейлист удалён из медиатеки.");
             }
         },
     )
@@ -120,7 +142,7 @@ pub fn list_widget() -> impl Widget<AppState> {
             if let Err(err) = r {
                 data.error_alert(err);
             } else {
-                data.info_alert("Playlist added to library.")
+                data.info_alert("Плейлист добавлен в медиатеку.")
             }
         },
     )
@@ -132,7 +154,7 @@ pub fn list_widget() -> impl Widget<AppState> {
             if let Err(err) = r {
                 data.error_alert(err);
             } else {
-                data.info_alert("Playlist renamed.")
+                data.info_alert("Плейлист переименован.")
             }
         },
     )
@@ -147,17 +169,26 @@ pub fn list_widget() -> impl Widget<AppState> {
     .on_command_async(
         REMOVE_TRACK,
         |d| WebApi::global().remove_track_from_playlist(&d.link.id, &d.track_uri),
-        |_, data, d| {
-            data.with_library_mut(|library| library.decrement_playlist_track_count(&d.link))
-        },
-        |e, data, (p, r)| {
+        |_, _, _| {},
+        |ctx, data, (request, r)| {
             if let Err(err) = r {
-                data.error_alert(err);
+                if let Error::WebApiStatus(403) = err {
+                    data.error_alert(format!(
+                        "Spotify refused to edit “{}” (403). Check your editing access to this playlist.",
+                        request.link.name
+                    ));
+                } else {
+                    data.error_alert(format!("Could not remove track from “{}”: {err}", request.link.name));
+                }
             } else {
-                data.info_alert("Removed from playlist.");
+                data.with_library_mut(|library| {
+                    library.decrement_playlist_track_count(&request.link)
+                });
+                data.info_alert("Удалено из плейлиста.");
+                if matches!(&data.nav, Nav::PlaylistDetail(link) if link.id == request.link.id) {
+                    ctx.submit_command(load_detail(request.link, data));
+                }
             }
-            // Re-submit the `LOAD_DETAIL` command to reload the playlist data.
-            e.submit_command(LOAD_DETAIL.with((p.link, data.clone())))
         },
     )
 }
@@ -165,7 +196,7 @@ pub fn list_widget() -> impl Widget<AppState> {
 fn unfollow_confirm_window(msg: UnfollowPlaylist) -> WindowDesc<AppState> {
     let win = WindowDesc::new(unfollow_playlist_confirm_widget(msg))
         .window_size((theme::grid(45.0), theme::grid(25.0)))
-        .title("Unfollow playlist")
+        .title("Отписаться от плейлиста")
         .resizable(false)
         .show_title(false)
         .transparent_titlebar(true);
@@ -210,7 +241,7 @@ fn unfollow_playlist_confirm_widget(msg: UnfollowPlaylist) -> impl Widget<AppSta
 fn rename_playlist_window(link: PlaylistLink) -> WindowDesc<AppState> {
     let win = WindowDesc::new(rename_playlist_widget(link))
         .window_size((theme::grid(45.0), theme::grid(30.0)))
-        .title("Rename playlist")
+        .title("Переименовать плейлист")
         .resizable(false)
         .show_title(false)
         .transparent_titlebar(true);
@@ -283,7 +314,7 @@ fn button_section(
             ctx.submit_command(selector.with(link_extractor()));
             ctx.window().close();
         });
-    let cancel_button = Button::new("Cancel")
+    let cancel_button = Button::new("Отмена")
         .fix_height(theme::grid(5.0))
         .fix_width(theme::grid(8.0))
         .padding_left(theme::grid(3.0))
@@ -353,11 +384,13 @@ pub fn playlist_widget(horizontal: bool) -> impl Widget<WithCtx<Playlist>> {
             .with_child(
                 Flex::column()
                     .with_child(playlist_name)
-                    .with_spacer(2.0)
-                    .with_child(playlist_description)
-                    .align_horizontal(UnitPoint::CENTER)
-                    .align_vertical(UnitPoint::TOP)
-                    .fix_size(theme::grid(16.0), theme::grid(8.0)),
+                    .with_child(Either::new(
+                        |playlist: &WithCtx<Playlist>, _| playlist.data.description.trim().is_empty(),
+                        Empty,
+                        playlist_description.padding((0.0, 2.0, 0.0, 0.0)),
+                    ))
+                    .fix_width(playlist_image_size)
+                    .clip(Size::new(playlist_image_size, theme::grid(10.0)).to_rect()),
             )
             .padding(theme::grid(1.0))
     } else {
@@ -422,9 +455,21 @@ fn async_playlist_info_widget() -> impl Widget<AppState> {
         )
         .on_command_async(
             LOAD_DETAIL,
-            |d| WebApi::global().get_playlist(&d.0.id),
-            |_, data, d| data.playlist_detail.playlist.defer(d.0),
-            |_, data, (d, r)| data.playlist_detail.playlist.update((d.0, r)),
+            |(link, _, _, _)| WebApi::global().get_playlist(&link.id),
+            |_, data, (link, _, _, request_id)| {
+                data.playlist_detail.request_id = request_id;
+                if !data.playlist_detail.playlist.contains(&link) {
+                    data.playlist_detail.playlist.defer(link);
+                }
+            },
+            |_, data, ((link, _, _, request_id), result)| {
+                if request_id == data.playlist_detail.request_id {
+                    let playlist = &mut data.playlist_detail.playlist;
+                    if result.is_ok() || !playlist.contains(&link) {
+                        playlist.resolve_or_reject(link, result);
+                    }
+                }
+            },
         )
 }
 
@@ -507,19 +552,35 @@ fn async_tracks_widget() -> impl Widget<AppState> {
         )
         .on_command_async(
             LOAD_DETAIL,
-            |arg: (PlaylistLink, AppState)| {
-                let d = arg.0;
-                let data = arg.1;
-                sort_playlist(&data, WebApi::global().get_playlist_tracks(&d.id))
+            |(link, criteria, order, _)| {
+                WebApi::global()
+                    .get_playlist_tracks(&link.id)
+                    .map(|tracks| sort_playlist(tracks, criteria, order))
             },
-            |_, data, d| data.playlist_detail.tracks.defer(d.0),
-            |_, data, (d, r)| {
-                let tracks = PlaylistTracks {
-                    id: d.0.id.clone(),
-                    name: d.0.name.clone(),
-                    tracks: r,
-                };
-                data.playlist_detail.tracks.update((d.0, Ok(tracks)))
+            |_, data, (link, _, _, request_id)| {
+                data.playlist_detail.request_id = request_id;
+                if !data.playlist_detail.tracks.contains(&link) {
+                    data.playlist_detail.tracks.defer(link);
+                }
+            },
+            |_, data, ((link, _, _, request_id), result)| {
+                if request_id != data.playlist_detail.request_id {
+                    return;
+                }
+                match result {
+                    Ok(tracks) => data.playlist_detail.tracks.resolve(
+                        link.clone(),
+                        PlaylistTracks {
+                            id: link.id,
+                            name: link.name,
+                            tracks,
+                        },
+                    ),
+                    Err(err) if data.playlist_detail.tracks.contains(&link) => {
+                        data.error_alert(err);
+                    }
+                    Err(err) => data.playlist_detail.tracks.reject(link, err),
+                }
             },
         )
 }
@@ -539,11 +600,17 @@ fn tracks_widget() -> impl Widget<WithCtx<PlaylistTracks>> {
     )
 }
 
-fn sort_playlist(data: &AppState, result: Result<Vector<Arc<Track>>, Error>) -> Vector<Arc<Track>> {
-    let sort_criteria = data.config.sort_criteria;
-    let sort_order = data.config.sort_order;
-
-    let playlist = result.unwrap_or_else(|_| Vector::new());
+fn sort_playlist(
+    playlist: Vector<Arc<Track>>,
+    sort_criteria: SortCriteria,
+    sort_order: SortOrder,
+) -> Vector<Arc<Track>> {
+    if sort_criteria == SortCriteria::DateAdded {
+        return match sort_order {
+            SortOrder::Ascending => playlist,
+            SortOrder::Descending => playlist.into_iter().rev().collect(),
+        };
+    }
 
     let sorted_playlist: Vector<Arc<Track>> = playlist
         .into_iter()
@@ -564,11 +631,7 @@ fn sort_playlist(data: &AppState, result: Result<Vector<Arc<Track>>, Error>) -> 
         })
         .collect();
 
-    if sort_criteria == SortCriteria::DateAdded && sort_order == SortOrder::Descending {
-        sorted_playlist.into_iter().rev().collect()
-    } else {
-        sorted_playlist
-    }
+    sorted_playlist
 }
 
 fn playlist_menu_ctx(playlist: &WithCtx<Playlist>) -> Menu<AppState> {
@@ -579,7 +642,8 @@ fn playlist_menu_ctx(playlist: &WithCtx<Playlist>) -> Menu<AppState> {
 
     menu = menu.entry(
         MenuItem::new(
-            LocalizedString::new("menu-item-copy-link").with_placeholder("Copy Link to Playlist"),
+            LocalizedString::new("menu-item-copy-link")
+                .with_placeholder("Скопировать ссылку на плейлист"),
         )
         .command(cmd::COPY.with(playlist.url())),
     );
@@ -595,14 +659,14 @@ fn playlist_menu_ctx(playlist: &WithCtx<Playlist>) -> Menu<AppState> {
             menu = menu.entry(
                 MenuItem::new(
                     LocalizedString::new("menu-unfollow-playlist")
-                        .with_placeholder("Delete playlist"),
+                        .with_placeholder("Удалить плейлист"),
                 )
                 .command(SHOW_UNFOLLOW_PLAYLIST_CONFIRM.with(unfollow_msg)),
             );
             menu = menu.entry(
                 MenuItem::new(
                     LocalizedString::new("menu-rename-playlist")
-                        .with_placeholder("Rename playlist"),
+                        .with_placeholder("Переименовать плейлист"),
                 )
                 .command(SHOW_RENAME_PLAYLIST_CONFIRM.with(playlist.link())),
             );
@@ -614,7 +678,7 @@ fn playlist_menu_ctx(playlist: &WithCtx<Playlist>) -> Menu<AppState> {
             menu = menu.entry(
                 MenuItem::new(
                     LocalizedString::new("menu-unfollow-playlist")
-                        .with_placeholder("Remove playlist from Your Library"),
+                        .with_placeholder("Удалить плейлист из медиатеки"),
                 )
                 .command(SHOW_UNFOLLOW_PLAYLIST_CONFIRM.with(unfollow_msg)),
             );
@@ -622,7 +686,8 @@ fn playlist_menu_ctx(playlist: &WithCtx<Playlist>) -> Menu<AppState> {
     } else {
         menu = menu.entry(
             MenuItem::new(
-                LocalizedString::new("menu-follow-playlist").with_placeholder("Follow Playlist"),
+                LocalizedString::new("menu-follow-playlist")
+                    .with_placeholder("Подписаться на плейлист"),
             )
             .command(FOLLOW_PLAYLIST.with(playlist.clone())),
         );

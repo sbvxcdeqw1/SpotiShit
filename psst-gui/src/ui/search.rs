@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use druid::{
     widget::{
-        CrossAxisAlignment, Either, Flex, Label, LabelText, List, MainAxisAlignment, Scroll,
-        TextBox,
+        Button, CrossAxisAlignment, Either, Flex, Label, LabelText, List, MainAxisAlignment,
+        Scroll, TextBox,
     },
     Data, Env, Insets, Lens, LensExt, RenderContext, Selector, Widget, WidgetExt,
 };
@@ -22,23 +22,51 @@ use super::{album, artist, playable, playlist, theme, track, utils};
 const NUMBER_OF_RESULTS_PER_TOPIC: usize = 5;
 const INDIVIDUAL_TOPIC_RESULTS_LIMIT: usize = 10;
 
-pub const LOAD_RESULTS: Selector<(Arc<str>, Option<SearchTopic>)> =
+const LOAD_RESULTS: Selector<(Arc<str>, Option<SearchTopic>)> =
     Selector::new("app.search.load-results");
-pub const OPEN_LINK: Selector<SpotifyUrl> = Selector::new("app.search.open-link");
-pub const SET_TOPIC: Selector<Option<SearchTopic>> = Selector::new("app.search.set-topic");
+const OPEN_LINK: Selector<SpotifyUrl> = Selector::new("app.search.open-link");
+const SET_TOPIC: Selector<Option<SearchTopic>> = Selector::new("app.search.set-topic");
+
+pub fn load_query(ctx: &mut druid::EventCtx, data: &AppState, query: &Arc<str>) {
+    if let Some(link) = SpotifyUrl::parse(query) {
+        if !data.search.results.is_deferred(&(link.id(), None)) {
+            ctx.submit_command(OPEN_LINK.with(link));
+        }
+    } else {
+        let key = (query.clone(), data.search.topic);
+        if !data.search.results.contains(&key) && !data.search.results.is_deferred(&key) {
+            ctx.submit_command(LOAD_RESULTS.with(key));
+        }
+    }
+}
 
 pub fn input_widget() -> impl Widget<AppState> {
     TextBox::new()
-        .with_placeholder("Search")
-        .controller(InputController::new().on_submit(|ctx, query, _| {
-            if query.trim().is_empty() {
-                return;
-            }
-            ctx.submit_command(cmd::NAVIGATE.with(Nav::SearchResults(query.clone().into())));
-        }))
+        .with_placeholder("Поиск")
+        .controller(InputController::new().on_submit(|ctx, query, _| submit(ctx, query)))
         .with_id(cmd::WIDGET_SEARCH_INPUT)
         .expand_width()
         .lens(AppState::search.then(Search::input))
+}
+
+fn submit(ctx: &mut druid::EventCtx, query: &str) {
+    let query = query.trim();
+    if !query.is_empty() {
+        ctx.submit_command(cmd::NAVIGATE.with(Nav::SearchResults(query.into())));
+    }
+}
+
+#[cfg(windows)]
+pub fn toolbar_widget() -> impl Widget<AppState> {
+    Flex::row()
+        .with_child(input_widget().fix_width(196.0))
+        .with_spacer(4.0)
+        .with_child(
+            Button::new("Найти").on_click(|ctx, data: &mut AppState, _| {
+                submit(ctx, &data.search.input);
+            }),
+        )
+        .padding((6.0, 0.0))
 }
 
 pub fn results_widget() -> impl Widget<AppState> {
@@ -103,7 +131,10 @@ fn async_results_widget() -> impl Widget<AppState> {
         Ctx::make(AppState::common_ctx, AppState::search.then(Search::results))
             .then(Ctx::in_promise()),
     )
-    .on_command_async(
+}
+
+pub fn attach(root: impl Widget<AppState> + 'static) -> impl Widget<AppState> {
+    root.on_command_async(
         LOAD_RESULTS,
         |(q, t)| {
             let topics = t
@@ -117,27 +148,40 @@ fn async_results_widget() -> impl Widget<AppState> {
             WebApi::global().search(&q, &topics, limit)
         },
         |_, data, (q, t)| data.search.results.defer((q, t)),
-        |_, data, r| data.search.results.update(r),
+        |_, data, response| {
+            match &response.1 {
+                Ok(results) => {
+                    log::info!("Catalog search completed ({} tracks)", results.tracks.len())
+                }
+                Err(error) => log::warn!("Catalog search failed: {error}"),
+            }
+            data.search.results.update(response);
+        },
     )
     .on_command(SET_TOPIC, |ctx, topic, data: &mut AppState| {
         data.search.topic = *topic;
-        if !data.search.input.is_empty() {
-            ctx.submit_command(
-                LOAD_RESULTS.with((data.search.input.clone().into(), data.search.topic)),
-            );
+        if let Nav::SearchResults(query) = &data.nav {
+            load_query(ctx, data, query);
         }
     })
     .on_command_async(
         OPEN_LINK,
         |l| WebApi::global().load_spotify_link(&l),
         |_, data, l| data.search.results.defer((l.id(), None)),
-        |ctx, data, (l, r)| match r {
-            Ok(nav) => {
-                data.search.results.clear();
-                ctx.submit_command(cmd::NAVIGATE.with(nav));
-            }
-            Err(err) => {
-                data.search.results.reject((l.id(), None), err);
+        |ctx, data, (link, result)| {
+            let key = (link.id(), None);
+            if data.search.results.is_deferred(&key) {
+                match result {
+                    Ok(nav) => {
+                        data.search.results.clear();
+                        if let Nav::SearchResults(query) = &data.nav {
+                            if SpotifyUrl::parse(query).map(|link| link.id()) == Some(key.0) {
+                                ctx.submit_command(cmd::NAVIGATE.with(nav));
+                            }
+                        }
+                    }
+                    Err(error) => data.search.results.reject(key, error),
+                }
             }
         },
     )
@@ -146,7 +190,7 @@ fn async_results_widget() -> impl Widget<AppState> {
 fn loaded_results_widget() -> impl Widget<WithCtx<SearchResults>> {
     Either::new(
         |results: &WithCtx<SearchResults>, _| results.data.is_empty(),
-        Label::new("No results")
+        Label::new("Ничего не найдено")
             .with_text_size(theme::TEXT_SIZE_LARGE)
             .with_text_color(theme::PLACEHOLDER_COLOR)
             .padding(theme::grid(6.0))

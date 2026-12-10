@@ -55,38 +55,40 @@ fn edit_menu() -> Menu<AppState> {
 fn view_menu() -> Menu<AppState> {
     Menu::new(LocalizedString::new("menu-view-menu").with_placeholder("View"))
         .entry(
-            MenuItem::new(LocalizedString::new("menu-item-home").with_placeholder("Home"))
+            MenuItem::new(LocalizedString::new("menu-item-home").with_placeholder("Главная"))
                 .command(cmd::NAVIGATE.with(Nav::Home))
                 .hotkey(SysMods::Cmd, "1"),
         )
         .entry(
             MenuItem::new(
-                LocalizedString::new("menu-item-saved-tracks").with_placeholder("Saved Tracks"),
+                LocalizedString::new("menu-item-saved-tracks").with_placeholder("Любимые треки"),
             )
             .command(cmd::NAVIGATE.with(Nav::SavedTracks))
             .hotkey(SysMods::Cmd, "2"),
         )
         .entry(
             MenuItem::new(
-                LocalizedString::new("menu-item-saved-albums").with_placeholder("Saved Albums"),
+                LocalizedString::new("menu-item-saved-albums")
+                    .with_placeholder("Сохранённые альбомы"),
             )
             .command(cmd::NAVIGATE.with(Nav::SavedAlbums))
             .hotkey(SysMods::Cmd, "3"),
         )
         .entry(
             MenuItem::new(
-                LocalizedString::new("menu-item-saved-shows").with_placeholder("Saved Shows"),
+                LocalizedString::new("menu-item-saved-shows")
+                    .with_placeholder("Сохранённые подкасты"),
             )
             .command(cmd::NAVIGATE.with(Nav::Shows))
             .hotkey(SysMods::Cmd, "4"),
         )
         .entry(
-            MenuItem::new(LocalizedString::new("menu-item-search").with_placeholder("Search..."))
+            MenuItem::new(LocalizedString::new("menu-item-search").with_placeholder("Поиск…"))
                 .command(cmd::SET_FOCUS.to(cmd::WIDGET_SEARCH_INPUT))
                 .hotkey(SysMods::Cmd, "l"),
         )
         .entry(
-            MenuItem::new(LocalizedString::new("menu-item-find").with_placeholder("Find..."))
+            MenuItem::new(LocalizedString::new("menu-item-find").with_placeholder("Найти…"))
                 .command(cmd::TOGGLE_FINDER)
                 .hotkey(SysMods::Cmd, "f"),
         )

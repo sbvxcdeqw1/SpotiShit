@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use druid::im::Vector;
-use druid::widget::{Either, Flex, Label, Scroll};
-use druid::{widget::List, LensExt, Selector, Widget, WidgetExt};
+use druid::widget::{CrossAxisAlignment, Either, Flex, Label, Scroll};
+use druid::{widget::List, Data, LensExt, Selector, Widget, WidgetExt};
 
 use crate::data::{Artist, Ctx, HomeDetail, MixedView, Show, Shows, Track, WithCtx};
 use crate::ui::library::{LOAD_SHOWS, SAVE_SHOW, UNSAVE_SHOW};
@@ -23,6 +23,7 @@ pub const LOAD_MADE_FOR_YOU: Selector = Selector::new("app.home.load-made-for-yo
 
 pub fn home_widget() -> impl Widget<AppState> {
     Flex::column()
+        .with_spacer(8.0)
         .with_child(made_for_you())
         .with_child(jump_back_in())
         .with_child(user_top_mixes())
@@ -31,16 +32,16 @@ pub fn home_widget() -> impl Widget<AppState> {
         .with_child(uniquely_yours())
         .with_child(your_shows())
         .with_child(shows_that_you_might_like())
-        .with_child(simple_title_label("Your top artists"))
+        .with_child(simple_title_label("Ваши любимые исполнители"))
         .with_child(user_top_artists_widget())
-        .with_child(simple_title_label("Your top tracks"))
+        .with_child(simple_title_label("Ваши любимые треки"))
         .with_child(user_top_tracks_widget())
+        .padding((8.0, 0.0, 8.0, 24.0))
 }
 
 fn simple_title_label(title: &str) -> impl Widget<AppState> {
     Flex::column().with_default_spacer().with_child(
-        Label::new(title)
-            .with_text_size(theme::grid(2.5))
+        theme::section_title(title)
             .align_left()
             .padding((theme::grid(1.5), 0.0)),
     )
@@ -87,14 +88,12 @@ fn uniquely_yours_results_widget() -> impl Widget<WithCtx<MixedView>> {
         Flex::column()
             .with_default_spacer()
             .with_child(
-                Label::new("Uniquely yours")
+                Label::new("Специально для вас")
                     .with_text_size(theme::grid(2.5))
                     .align_left()
                     .padding((theme::grid(1.5), theme::grid(1.5))),
             )
-            .with_child(
-                Scroll::new(Flex::row().with_child(playlist_results_widget())).align_left(),
-            ),
+            .with_child(card_scroller(playlist_results_widget())),
     )
 }
 
@@ -177,7 +176,7 @@ pub fn your_shows() -> impl Widget<AppState> {
                 data.home_detail.your_shows.update((
                     (),
                     r.1.clone().map(|saved_shows| MixedView {
-                        title: "Saved Shows".into(),
+                        title: "Сохранённые подкасты".into(),
                         playlists: Vec::new().into(),
                         artists: Vec::new().into(),
                         albums: Vec::new().into(),
@@ -201,7 +200,7 @@ pub fn your_shows() -> impl Widget<AppState> {
                 if let Err(err) = r {
                     data.error_alert(err);
                 } else {
-                    data.info_alert("Show added to library.");
+                    data.info_alert("Подкаст добавлен в медиатеку.");
                 }
             },
         )
@@ -217,7 +216,7 @@ pub fn your_shows() -> impl Widget<AppState> {
                 if let Err(err) = r {
                     data.error_alert(err);
                 } else {
-                    data.info_alert("Show removed from library.");
+                    data.info_alert("Подкаст удалён из медиатеки.");
                 }
             },
         )
@@ -266,17 +265,39 @@ pub fn loaded_results_widget() -> impl Widget<WithCtx<MixedView>> {
                 && results.data.shows.is_empty()
         },
         Empty,
-        Flex::column().with_child(title_label()).with_child(
-            Scroll::new(
+        Flex::column()
+            .with_child(title_label())
+            .with_child(card_scroller(
                 Flex::row()
+                    .cross_axis_alignment(CrossAxisAlignment::Start)
                     .with_child(playlist_results_widget())
                     .with_child(album_results_widget())
                     .with_child(artist_results_widget())
                     .with_child(show_results_widget()),
-            )
-            .align_left(),
-        ),
+            )),
     )
+}
+
+fn card_scroller<T: Data>(cards: impl Widget<T> + 'static) -> impl Widget<T> {
+    Scroll::new(cards.padding((0.0, 0.0, 0.0, 18.0)))
+        .horizontal()
+        .env_scope(|env, _| {
+            let color = env.get(theme::GREY_400);
+            env.set(theme::SCROLLBAR_COLOR, color.clone());
+            env.set(theme::SCROLLBAR_BORDER_COLOR, color);
+            env.set(theme::SCROLLBAR_WIDTH, 5.0);
+            env.set(theme::SCROLLBAR_PAD, 3.0);
+            env.set(theme::SCROLLBAR_RADIUS, 3.0);
+            env.set(theme::SCROLLBAR_MAX_OPACITY, 0.7);
+        })
+        .align_left()
+}
+
+fn shelf_card<T: Data>(card: impl Widget<T> + 'static) -> impl Widget<T> {
+    card.fix_width(theme::grid(18.0))
+        .background(theme::GREY_600)
+        .rounded(theme::BUTTON_BORDER_RADIUS)
+        .padding((4.0, 0.0))
 }
 
 fn title_label() -> impl Widget<WithCtx<MixedView>> {
@@ -286,10 +307,25 @@ fn title_label() -> impl Widget<WithCtx<MixedView>> {
         Flex::column()
             .with_default_spacer()
             .with_child(
-                Label::raw()
-                    .with_text_size(theme::grid(2.5))
-                    .align_left()
-                    .padding((theme::grid(1.5), theme::grid(0.5))),
+                Label::dynamic(|title: &Arc<str>, _| {
+                    if let Some(name) = title
+                        .strip_prefix("Made For ")
+                        .or_else(|| title.strip_prefix("Made for "))
+                    {
+                        return format!("Подборки для {name}");
+                    }
+                    match title.as_ref() {
+                        "Jump back in" => "Слушайте снова",
+                        "Recommended stations" => "Рекомендованные радиостанции",
+                        "Best of artists" => "Лучшее от исполнителей",
+                        "Uniquely yours" => "Специально для вас",
+                        _ => title.as_ref(),
+                    }
+                    .to_owned()
+                })
+                .with_text_size(theme::grid(2.5))
+                .align_left()
+                .padding((theme::grid(1.5), theme::grid(0.5))),
             )
             .with_default_spacer()
             .align_left(),
@@ -301,9 +337,7 @@ fn artist_results_widget() -> impl Widget<WithCtx<MixedView>> {
     Either::new(
         |artists: &Vector<Artist>, _| artists.is_empty(),
         Empty,
-        Scroll::new(List::new(|| artist::artist_widget(true)).horizontal())
-            .horizontal()
-            .align_left(),
+        List::new(|| shelf_card(artist::artist_widget(true))).horizontal(),
     )
     .lens(Ctx::data().then(MixedView::artists))
 }
@@ -313,9 +347,8 @@ fn album_results_widget() -> impl Widget<WithCtx<MixedView>> {
         |playlists: &WithCtx<MixedView>, _| playlists.data.albums.is_empty(),
         Empty,
         Flex::column().with_child(
-            Scroll::new(List::new(|| album::album_widget(true)).horizontal())
+            List::new(|| shelf_card(album::album_widget(true)))
                 .horizontal()
-                .align_left()
                 .lens(Ctx::map(MixedView::albums)),
         ),
     )
@@ -326,9 +359,8 @@ fn playlist_results_widget() -> impl Widget<WithCtx<MixedView>> {
         |playlists: &WithCtx<MixedView>, _| playlists.data.playlists.is_empty(),
         Empty,
         Flex::column().with_child(
-            Scroll::new(List::new(|| playlist::playlist_widget(true)).horizontal())
+            List::new(|| shelf_card(playlist::playlist_widget(true)))
                 .horizontal()
-                .align_left()
                 .lens(Ctx::map(MixedView::playlists)),
         ),
     )
@@ -338,9 +370,7 @@ fn show_results_widget() -> impl Widget<WithCtx<MixedView>> {
     Either::new(
         |shows: &WithCtx<Vector<Arc<Show>>>, _| shows.data.is_empty(),
         Empty,
-        Flex::column().with_child(
-            Scroll::new(List::new(|| show::show_widget(true)).horizontal()).align_left(),
-        ),
+        List::new(|| shelf_card(show::show_widget(true))).horizontal(),
     )
     .lens(Ctx::map(MixedView::shows))
 }
@@ -348,7 +378,7 @@ fn show_results_widget() -> impl Widget<WithCtx<MixedView>> {
 fn user_top_artists_widget() -> impl Widget<AppState> {
     Async::new(
         spinner_widget,
-        || Scroll::new(List::new(|| artist::artist_widget(true)).horizontal()).horizontal(),
+        || card_scroller(List::new(|| shelf_card(artist::artist_widget(true))).horizontal()),
         error_widget,
     )
     .lens(AppState::home_detail.then(HomeDetail::user_top_artists))

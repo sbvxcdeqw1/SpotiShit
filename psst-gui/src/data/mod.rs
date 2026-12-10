@@ -36,6 +36,7 @@ pub use crate::data::{
     album::{Album, AlbumDetail, AlbumLink, AlbumType, DatePrecision},
     artist::{
         Artist, ArtistAlbums, ArtistDetail, ArtistInfo, ArtistLink, ArtistOverview, ArtistStats,
+        ArtistTracks,
     },
     config::{AudioQuality, Authentication, Config, Preferences, PreferencesTab, Theme},
     ctx::Ctx,
@@ -54,7 +55,7 @@ pub use crate::data::{
     search::{Search, SearchResults, SearchTopic},
     show::{Episode, LastEpisode, Show, ShowDetail, ShowEpisodes, ShowLink},
     slider_scroll_scale::SliderScrollScale,
-    track::{AudioAnalysis, Track, TrackId, TrackLines},
+    track::{LastTrack, LyricLine, Track, TrackId, TrackLines},
     user::{PublicUser, UserProfile},
     utils::{Cached, Image, Page},
 };
@@ -71,6 +72,7 @@ pub struct AppState {
     pub config: Config,
     pub preferences: Preferences,
     pub playback: Playback,
+    pub soloist_active: bool,
     pub search: Search,
     pub song_radio: Promise<SongRadio, TrackId>,
     pub album_detail: AlbumDetail,
@@ -83,7 +85,20 @@ pub struct AppState {
     pub alerts: Vector<Alert>,
     pub finder: Finder,
     pub added_queue: Vector<QueueEntry>,
-    pub lyrics: Promise<Vector<TrackLines>>,
+    pub show_now_playing: bool,
+    pub spotify_dj_active: bool,
+    pub starting_dj: bool,
+    pub changing_dj_mix: bool,
+    #[cfg(windows)]
+    pub update_release: Option<crate::updates::UpdateRelease>,
+    #[cfg(windows)]
+    pub downloading_update: bool,
+    pub canvas: Promise<Option<Arc<str>>, TrackId>,
+    pub canvas_expanded: bool,
+    #[cfg(windows)]
+    pub window_viewport: druid::Size,
+    pub follow_lyrics: bool,
+    pub lyrics: Promise<Arc<Vec<LyricLine>>, TrackId>,
     pub credits: Option<TrackCredits>,
 }
 
@@ -105,7 +120,10 @@ impl AppState {
         });
         let playback = Playback {
             state: PlaybackState::Stopped,
+            dj_speaking: false,
             now_playing: None,
+            engine_duration: None,
+            seek_preview: None,
             queue_behavior: config.queue_behavior,
             queue: Vector::new(),
             volume: config.volume,
@@ -121,8 +139,11 @@ impl AppState {
                 cache_size: Promise::Empty,
                 auth: Authentication::new(),
                 lastfm_auth_result: None,
+                vless_pending: false,
+                vless_status: None,
             },
             playback,
+            soloist_active: false,
             added_queue: Vector::new(),
             search: Search {
                 input: "".into(),
@@ -149,10 +170,12 @@ impl AppState {
                 artist: Promise::Empty,
                 albums: Promise::Empty,
                 overview: Promise::Empty,
+                tracks: Promise::Empty,
             },
             playlist_detail: PlaylistDetail {
                 playlist: Promise::Empty,
                 tracks: Promise::Empty,
+                request_id: 0,
             },
             show_detail: ShowDetail {
                 show: Promise::Empty,
@@ -162,6 +185,19 @@ impl AppState {
             common_ctx,
             alerts: Vector::new(),
             finder: Finder::new(),
+            show_now_playing: false,
+            spotify_dj_active: false,
+            starting_dj: false,
+            changing_dj_mix: false,
+            #[cfg(windows)]
+            update_release: None,
+            #[cfg(windows)]
+            downloading_update: false,
+            canvas: Promise::Empty,
+            canvas_expanded: false,
+            #[cfg(windows)]
+            window_viewport: druid::Size::ZERO,
+            follow_lyrics: true,
             lyrics: Promise::Empty,
             credits: None,
         }
@@ -171,10 +207,8 @@ impl AppState {
 impl AppState {
     pub fn navigate(&mut self, nav: &Nav) {
         if &self.nav != nav {
-            let previous = mem::replace(&mut self.nav, nav.to_owned());
+            let previous = self.change_route(nav.to_owned());
             self.history.push_back(previous);
-            self.config.last_route.replace(nav.to_owned());
-            Arc::make_mut(&mut self.common_ctx).nav = nav.to_owned();
         }
     }
 
@@ -190,16 +224,28 @@ impl AppState {
                 nav = Nav::AlbumDetail(album, None);
             }
 
-            self.nav = nav;
-            self.config.last_route.replace(self.nav.to_owned());
-            Arc::make_mut(&mut self.common_ctx).nav = self.nav.clone();
+            self.change_route(nav);
         }
+    }
+
+    fn change_route(&mut self, nav: Nav) -> Nav {
+        let previous = mem::replace(&mut self.nav, nav);
+        if matches!(previous, Nav::Preferences) {
+            self.preferences.reset();
+            self.preferences.auth.clear();
+        }
+        if !matches!(self.nav, Nav::Preferences) {
+            self.config.last_route.replace(self.nav.clone());
+        }
+        Arc::make_mut(&mut self.common_ctx).nav = self.nav.clone();
+        previous
     }
 
     pub fn refresh_all(&mut self) {
         self.album_detail.album = Promise::Empty;
         self.artist_detail.overview = Promise::Empty;
         self.artist_detail.albums = Promise::Empty;
+        self.artist_detail.tracks = Promise::Empty;
         self.artist_detail.artist = Promise::Empty;
         self.playlist_detail.playlist = Promise::Empty;
         self.playlist_detail.tracks = Promise::Empty;
@@ -240,6 +286,13 @@ impl AppState {
     }
 
     pub fn loading_playback(&mut self, item: Playable, origin: PlaybackOrigin) {
+        self.playback.dj_speaking = false;
+        self.playback.engine_duration = None;
+        self.playback.seek_preview = None;
+        if item.track().is_some_and(|track| !track.is_local) {
+            self.show_now_playing = true;
+            self.follow_lyrics = true;
+        }
         self.common_ctx_mut().now_playing.take();
         self.playback.state = PlaybackState::Loading;
         self.playback.now_playing.replace(NowPlaying {
@@ -251,7 +304,21 @@ impl AppState {
     }
 
     pub fn start_playback(&mut self, item: Playable, origin: PlaybackOrigin, progress: Duration) {
+        let is_selected = self
+            .playback
+            .now_playing
+            .as_ref()
+            .is_some_and(|playing| playing.item.id() == item.id());
+        if !is_selected {
+            self.playback.engine_duration = None;
+            self.playback.seek_preview = None;
+        }
+        if !is_selected && item.track().is_some_and(|track| !track.is_local) {
+            self.show_now_playing = true;
+            self.follow_lyrics = true;
+        }
         self.config.last_track = item.track().map(|track| track.id);
+        self.config.last_track_details = item.track().map(LastTrack::from_track);
         self.config.last_episode = match &item {
             Playable::Episode(episode) => Some(episode.as_ref().into()),
             Playable::Track(_) => None,
@@ -264,6 +331,17 @@ impl AppState {
             progress,
             library: Arc::clone(&self.library),
         });
+        self.save_playback();
+    }
+
+    pub fn save_playback(&mut self) {
+        self.config.volume = self.playback.volume;
+        if self.playback.state != PlaybackState::Loading {
+            if let Some(playing) = &self.playback.now_playing {
+                self.config.last_position = playing.progress;
+            }
+        }
+        self.config.save();
     }
 
     /// Show track or episode from the previous run as paused where it was left.
@@ -315,6 +393,8 @@ impl AppState {
 
     pub fn stop_playback(&mut self) {
         self.playback.state = PlaybackState::Stopped;
+        self.playback.engine_duration = None;
+        self.playback.seek_preview = None;
         self.playback.now_playing.take();
         self.common_ctx_mut().now_playing.take();
     }

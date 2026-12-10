@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use druid::{
-    widget::{CrossAxisAlignment, Either, Flex, Label, LineBreaking, ViewSwitcher},
-    Env, Lens, LensExt, LocalizedString, Menu, MenuItem, Size, TextAlignment, Widget, WidgetExt,
+    text::{RichText, RichTextBuilder, TextLayout},
+    widget::{Controller, CrossAxisAlignment, Either, Flex, Label, LineBreaking, ViewSwitcher},
+    BoxConstraints, Cursor, Env, Event, EventCtx, Key, LayoutCtx, LensExt, LifeCycle, LifeCycleCtx,
+    LocalizedString, Menu, MenuItem, MouseButton, PaintCtx, Point, RenderContext, Size,
+    TextAlignment, UpdateCtx, Widget, WidgetExt,
 };
 use psst_core::{
-    audio::normalize::NormalizationLevel,
-    item_id::{ItemId, ItemIdType},
-    player::item::PlaybackItem,
+    audio::normalize::NormalizationLevel, item_id::ItemIdType, player::item::PlaybackItem,
 };
 
 use crate::{
@@ -17,13 +18,13 @@ use crate::{
         QueueEntry, Track,
     },
     ui::playlist,
-    widget::{fill_between::FillBetween, icons, Empty, MyWidgetExt, RemoteImage},
+    widget::{icons, Empty, MyWidgetExt, RemoteImage},
 };
 
 use super::{
     library,
-    playable::{self, PlayRow},
-    theme,
+    playable::PlayRow,
+    theme, track_remove,
     utils::{self, placeholder_widget},
 };
 
@@ -51,7 +52,9 @@ impl Display {
 }
 
 pub fn playable_widget(track: &Track, display: Display) -> impl Widget<PlayRow<Arc<Track>>> {
-    let mut main_row = Flex::row();
+    let mut play_area = Flex::row()
+        .must_fill_main_axis(true)
+        .cross_axis_alignment(CrossAxisAlignment::Center);
     let mut major = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
     let mut minor = Flex::row();
 
@@ -75,7 +78,7 @@ pub fn playable_widget(track: &Track, display: Display) -> impl Widget<PlayRow<A
         let album_cover = rounded_cover_widget(theme::grid(4.0))
             .padding_right(theme::grid(1.0))
             .lens(PlayRow::item);
-        main_row.add_child(Either::new(
+        play_area.add_child(Either::new(
             |row, _| row.ctx.show_track_cover,
             album_cover,
             Empty,
@@ -88,8 +91,7 @@ pub fn playable_widget(track: &Track, display: Display) -> impl Widget<PlayRow<A
             .with_line_break_mode(LineBreaking::Clip)
             .lens(PlayRow::item.then(Track::name.in_arc()))
             .padding_right(theme::grid(1.0));
-        let is_playing = playable::is_playing_marker_widget().lens(PlayRow::is_playing);
-        major.add_flex_child(FillBetween::new(track_name, is_playing), 1.0);
+        major.add_flex_child(track_name, 1.0);
     }
 
     let mut minor_row = Flex::row();
@@ -98,28 +100,13 @@ pub fn playable_widget(track: &Track, display: Display) -> impl Widget<PlayRow<A
         minor_row.add_child(icon);
         minor_row.add_spacer(theme::grid(0.5));
     }
-    let minor_label = Label::dynamic(move |row: &PlayRow<Arc<Track>>, _| {
-        let artist = if display.artist {
-            row.item.artist_names()
-        } else {
-            String::new()
-        };
-        let album = if display.album {
-            let mut album_name = String::new();
-            Track::lens_album_name().with(&row.item, |name| album_name = name.to_string());
-            album_name
-        } else {
-            String::new()
-        };
-        if !artist.is_empty() && !album.is_empty() {
-            format!("{artist} • {album}")
-        } else {
-            format!("{artist}{album}")
-        }
-    })
-    .with_line_break_mode(LineBreaking::Clip)
-    .with_text_size(theme::TEXT_SIZE_SMALL)
-    .with_text_color(theme::PLACEHOLDER_COLOR);
+    let minor_label = credits_links(
+        display.artist,
+        display.album,
+        Some(theme::TEXT_SIZE_SMALL),
+        false,
+    )
+    .lens(PlayRow::item);
 
     minor_row.add_flex_child(minor_label, 1.0);
     minor.add_flex_child(minor_row, 1.0);
@@ -137,11 +124,12 @@ pub fn playable_widget(track: &Track, display: Display) -> impl Widget<PlayRow<A
 
     let track_duration =
         Label::<Arc<Track>>::dynamic(|track, _| utils::as_minutes_and_seconds(track.duration))
+            .with_font(theme::UI_FONT_MONO)
             .with_text_size(theme::TEXT_SIZE_SMALL)
             .with_text_color(theme::PLACEHOLDER_COLOR)
-            .lens(PlayRow::item);
-    major.add_default_spacer();
-    major.add_child(track_duration);
+            .lens(PlayRow::item)
+            .align_horizontal(druid::UnitPoint::RIGHT)
+            .fix_width(52.0);
 
     let saved = ViewSwitcher::new(
         |row: &PlayRow<Arc<Track>>, _| row.ctx.library.saved_tracks.is_resolved(),
@@ -160,7 +148,9 @@ pub fn playable_widget(track: &Track, display: Display) -> impl Widget<PlayRow<A
             .on_left_click(|ctx, _, row, _| {
                 let track = &row.item;
                 if row.ctx.library.contains_track(track) {
-                    ctx.submit_command(library::UNSAVE_TRACK.with(track.id))
+                    ctx.submit_command(
+                        track_remove::ASK.with(track_remove::TrackRemoval::Library(track.clone())),
+                    )
                 } else {
                     ctx.submit_command(library::SAVE_TRACK.with(track.clone()))
                 }
@@ -170,21 +160,25 @@ pub fn playable_widget(track: &Track, display: Display) -> impl Widget<PlayRow<A
         },
     );
 
-    main_row
+    play_area.add_flex_child(
+        Flex::column()
+            .cross_axis_alignment(CrossAxisAlignment::Start)
+            .with_child(major)
+            .with_spacer(2.0)
+            .with_child(minor),
+        1.0,
+    );
+    play_area.add_child(track_duration);
+
+    Flex::row()
         .with_flex_child(
-            Flex::column()
-                .cross_axis_alignment(CrossAxisAlignment::Start)
-                .with_child(major)
-                .with_spacer(2.0)
-                .with_child(minor)
-                .on_left_click_when(
-                    |row: &PlayRow<Arc<Track>>| !row.ctx.is_unplayable_track(&row.item),
-                    |ctx, _, row, _| ctx.submit_notification(cmd::PLAY.with(row.position)),
-                ),
+            play_area
+                .expand_width()
+                .controller(PlayTrackClick::default()),
             1.0,
         )
         .with_default_spacer()
-        .with_child(saved.center())
+        .with_child(saved.center().fix_width(20.0))
         .padding(theme::grid(1.0))
         .link()
         .active(|row: &PlayRow<Arc<Track>>, _env: &Env| {
@@ -197,7 +191,7 @@ pub fn playable_widget(track: &Track, display: Display) -> impl Widget<PlayRow<A
                 matches!(playable, Playable::Track(track) if track.id == row.item.id)
             })
         })
-        .rounded(theme::BUTTON_BORDER_RADIUS)
+        .rounded(8.0)
         .env_scope(|env, row: &PlayRow<Arc<Track>>| {
             // Grey out tracks that cannot be played.
             if row.ctx.is_unplayable_track(&row.item) {
@@ -209,6 +203,177 @@ pub fn playable_widget(track: &Track, display: Display) -> impl Widget<PlayRow<A
             }
         })
         .context_menu(track_row_menu)
+}
+
+#[derive(Default)]
+struct PlayTrackClick {
+    pressed: bool,
+}
+
+impl<W: Widget<PlayRow<Arc<Track>>>> Controller<PlayRow<Arc<Track>>, W> for PlayTrackClick {
+    fn event(
+        &mut self,
+        child: &mut W,
+        ctx: &mut EventCtx,
+        event: &Event,
+        row: &mut PlayRow<Arc<Track>>,
+        env: &Env,
+    ) {
+        child.event(ctx, event, row, env);
+        match event {
+            Event::MouseMove(_) if ctx.is_hot() && !ctx.is_handled() => {
+                ctx.set_cursor(&Cursor::Pointer);
+            }
+            Event::MouseDown(mouse) if mouse.button == MouseButton::Left => {
+                self.pressed = ctx.is_hot() && !ctx.is_handled();
+                if self.pressed {
+                    ctx.set_active(true);
+                }
+            }
+            Event::MouseUp(mouse) if mouse.button == MouseButton::Left && self.pressed => {
+                self.pressed = false;
+                ctx.set_active(false);
+                if ctx.is_hot() && !ctx.is_handled() {
+                    ctx.submit_notification(cmd::PLAY.with(row.position));
+                    ctx.set_handled();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn credits_links(
+    show_artists: bool,
+    show_album: bool,
+    size: Option<Key<f64>>,
+    wrap: bool,
+) -> impl Widget<Arc<Track>> {
+    ViewSwitcher::new(
+        |track: &Arc<Track>, _| track.clone(),
+        move |track, _, _| {
+            let mut text = RichTextBuilder::new();
+            if show_artists {
+                for (index, artist) in track.artists.iter().enumerate() {
+                    if index > 0 {
+                        text.push(", ");
+                    }
+                    let mut name = text.push(&artist.name);
+                    if !artist.id.is_empty() {
+                        name.link(cmd::NAVIGATE.with(Nav::ArtistDetail(artist.clone())));
+                    }
+                }
+            }
+            if show_album {
+                if show_artists && !track.artists.is_empty() {
+                    text.push(" • ");
+                }
+                let mut name = text.push(&track.album_name());
+                if let Some(album) = track.album.as_ref().filter(|album| !album.id.is_empty()) {
+                    name.link(cmd::NAVIGATE.with(Nav::AlbumDetail(album.clone(), None)));
+                }
+            }
+            let mut layout = TextLayout::from_text(text.build());
+            layout.set_text_color(theme::PLACEHOLDER_COLOR);
+            if let Some(size) = size.clone() {
+                layout.set_text_size(size);
+            }
+            CreditsLinks {
+                layout,
+                pressed: None,
+                hovered: None,
+                wrap,
+            }
+            .boxed()
+        },
+    )
+}
+
+struct CreditsLinks {
+    layout: TextLayout<RichText>,
+    pressed: Option<std::ops::Range<usize>>,
+    hovered: Option<std::ops::Range<usize>>,
+    wrap: bool,
+}
+
+impl Widget<Arc<Track>> for CreditsLinks {
+    fn event(&mut self, ctx: &mut EventCtx, event: &Event, _: &mut Arc<Track>, _: &Env) {
+        let link_at = |point: Point| self.layout.link_for_pos(point - druid::Vec2::new(2.0, 0.0));
+        match event {
+            Event::MouseMove(mouse) => {
+                let hovered = link_at(mouse.pos).map(|link| link.range.clone());
+                if hovered.is_some() {
+                    ctx.set_cursor(&Cursor::Pointer);
+                } else {
+                    ctx.clear_cursor();
+                }
+                if self.hovered != hovered {
+                    self.hovered = hovered;
+                    ctx.request_paint();
+                }
+            }
+            Event::MouseDown(mouse) if mouse.button == MouseButton::Left => {
+                if let Some(link) = link_at(mouse.pos) {
+                    self.pressed = Some(link.range.clone());
+                    ctx.set_active(true);
+                    ctx.set_handled();
+                }
+            }
+            Event::MouseUp(mouse) if mouse.button == MouseButton::Left && ctx.is_active() => {
+                ctx.set_active(false);
+                if let Some(link) = link_at(mouse.pos) {
+                    if ctx.is_hot() && self.pressed.as_ref() == Some(&link.range) {
+                        ctx.submit_command(link.command.clone());
+                    }
+                }
+                self.pressed = None;
+                ctx.set_handled();
+            }
+            _ => {}
+        }
+    }
+
+    fn lifecycle(&mut self, ctx: &mut LifeCycleCtx, event: &LifeCycle, _: &Arc<Track>, _: &Env) {
+        if matches!(event, LifeCycle::HotChanged(false)) && self.hovered.take().is_some() {
+            ctx.request_paint();
+        }
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx, _: &Arc<Track>, _: &Arc<Track>, _: &Env) {
+        if self.layout.needs_rebuild_after_update(ctx) {
+            ctx.request_layout();
+        }
+    }
+
+    fn layout(
+        &mut self,
+        ctx: &mut LayoutCtx,
+        bc: &BoxConstraints,
+        _: &Arc<Track>,
+        env: &Env,
+    ) -> Size {
+        if self.wrap {
+            self.layout.set_wrap_width((bc.max().width - 4.0).max(0.0));
+        }
+        self.layout.rebuild_if_needed(ctx.text(), env);
+        let size = self.layout.size();
+        bc.constrain(Size::new(size.width + 4.0, size.height))
+    }
+
+    fn paint(&mut self, ctx: &mut PaintCtx, _: &Arc<Track>, env: &Env) {
+        let bounds = ctx.size().to_rect();
+        ctx.with_save(|ctx| {
+            ctx.clip(bounds);
+            self.layout.draw(ctx, Point::new(2.0, 0.0));
+            if let Some(range) = &self.hovered {
+                for rect in self.layout.rects_for_range(range.clone()) {
+                    let y = rect.y1 - 1.0;
+                    let underline = druid::kurbo::Line::new((rect.x0 + 2.0, y), (rect.x1 + 2.0, y));
+                    ctx.stroke(underline, &env.get(theme::PLACEHOLDER_COLOR), 1.0);
+                }
+            }
+        });
+    }
 }
 
 fn cover_widget(size: f64) -> impl Widget<Arc<Track>> {
@@ -246,6 +411,69 @@ fn track_row_menu(row: &PlayRow<Arc<Track>>) -> Menu<AppState> {
     track_menu(&row.item, &row.ctx.library, &row.origin)
 }
 
+fn remove_from_playlist_item(
+    track: &Track,
+    library: &Library,
+    origin: &PlaybackOrigin,
+) -> Option<MenuItem<AppState>> {
+    let PlaybackOrigin::Playlist(link) = origin else {
+        return None;
+    };
+    if !library
+        .writable_playlists()
+        .iter()
+        .any(|playlist| playlist.id == link.id)
+    {
+        return None;
+    }
+
+    Some(
+        MenuItem::new(
+            LocalizedString::new("menu-item-remove-from-playlist")
+                .with_placeholder("Удалить из этого плейлиста"),
+        )
+        .command(
+            track_remove::ASK.with(track_remove::TrackRemoval::Playlist {
+                name: track.name.clone(),
+                request: PlaylistRemoveTrack {
+                    link: link.clone(),
+                    track_uri: track.id.0.to_uri()?.into(),
+                },
+            }),
+        ),
+    )
+}
+
+fn playlist_track_menu(
+    track: &Track,
+    library: &Library,
+    origin: &PlaybackOrigin,
+) -> Menu<AppState> {
+    let mut menu = Menu::new(
+        LocalizedString::new("menu-item-add-to-playlist").with_placeholder("Добавить в плейлист"),
+    );
+    if let Some(remove) = remove_from_playlist_item(track, library, origin) {
+        menu = menu.entry(remove).separator();
+    }
+
+    let writable = library.writable_playlists();
+    if writable.is_empty() {
+        return menu
+            .entry(MenuItem::new("Нет доступных для редактирования плейлистов").enabled(false));
+    }
+    for playlist in writable {
+        menu = menu.entry(
+            MenuItem::new(format!("Добавить в «{}»", playlist.name)).command(
+                playlist::ADD_TRACK.with(PlaylistAddTrack {
+                    link: playlist.link(),
+                    track_id: track.id,
+                }),
+            ),
+        );
+    }
+    menu
+}
+
 pub fn track_menu(
     track: &Arc<Track>,
     library: &Library,
@@ -259,7 +487,7 @@ pub fn track_menu(
             LocalizedString::new("menu-item-show-artist-name")
                 .with_placeholder(format!("Go to Artist \"{}\"", artist_link.name))
         } else {
-            LocalizedString::new("menu-item-show-artist").with_placeholder("Go to Artist")
+            LocalizedString::new("menu-item-show-artist").with_placeholder("Перейти к исполнителю")
         };
         menu = menu.entry(
             MenuItem::new(title)
@@ -270,7 +498,7 @@ pub fn track_menu(
     if let Some(album_link) = track.album.as_ref() {
         menu = menu.entry(
             MenuItem::new(
-                LocalizedString::new("menu-item-show-album").with_placeholder("Go to Album"),
+                LocalizedString::new("menu-item-show-album").with_placeholder("Перейти к альбому"),
             )
             .command(cmd::NAVIGATE.with(Nav::AlbumDetail(album_link.to_owned(), None))),
         );
@@ -278,14 +506,14 @@ pub fn track_menu(
 
     menu = menu.entry(
         MenuItem::new(
-            LocalizedString::new("menu-item-song-radio").with_placeholder("Go to Song Radio"),
+            LocalizedString::new("menu-item-song-radio").with_placeholder("Открыть радио по треку"),
         )
         .command(cmd::NAVIGATE.with(Nav::SongRadio(track.id))),
     );
 
     menu = menu.entry(
         MenuItem::new(
-            LocalizedString::new("menu-item-show-credits").with_placeholder("Show Track Credits"),
+            LocalizedString::new("menu-item-show-credits").with_placeholder("Участники записи"),
         )
         .command(cmd::SHOW_CREDITS_WINDOW.with(track.clone())),
     );
@@ -294,75 +522,39 @@ pub fn track_menu(
 
     menu = menu.entry(
         MenuItem::new(
-            LocalizedString::new("menu-item-copy-link").with_placeholder("Copy Link to Track"),
+            LocalizedString::new("menu-item-copy-link")
+                .with_placeholder("Скопировать ссылку на трек"),
         )
         .command(cmd::COPY.with(track.url())),
     );
+    if track.id.0.id_type == ItemIdType::Track {
+        menu = menu.entry(
+            MenuItem::new("Открыть трек в Spotify").command(cmd::GO_TO_URL.with(track.url())),
+        );
+    }
 
     if library.contains_track(track) {
         menu = menu.entry(
             MenuItem::new(
                 LocalizedString::new("menu-item-remove-from-library")
-                    .with_placeholder("Remove Track from Library"),
+                    .with_placeholder("Удалить трек из медиатеки"),
             )
-            .command(library::UNSAVE_TRACK.with(track.id)),
+            .command(track_remove::ASK.with(track_remove::TrackRemoval::Library(track.clone()))),
         );
     } else {
         menu = menu.entry(
             MenuItem::new(
                 LocalizedString::new("menu-item-save-to-library")
-                    .with_placeholder("Save Track to Library"),
+                    .with_placeholder("Сохранить трек в медиатеку"),
             )
             .command(library::SAVE_TRACK.with(track.clone())),
         );
     }
 
-    if let PlaybackOrigin::Playlist(playlist) = origin {
-        // Do some (hopefully) quick checks to determine if we should give the
-        // option to remove items from this playlist, only allowing it if the
-        // playlist is collaborative or we are the owner of it
-        let should_show = {
-            if let Some(details) = library
-                .playlists
-                .resolved()
-                .and_then(|pl| pl.iter().find(|p| p.id == playlist.id))
-            {
-                if details.collaborative {
-                    true
-                } else if let Some(user) = library.user_profile.resolved() {
-                    user.id == details.owner.id
-                } else {
-                    // If we can find the playlist, but for some reason can't
-                    // resolve our own user, just show the option anyways and
-                    // we'll see an error at the bottom if it doesn't work
-                    // when they try to remove a track
-                    true
-                }
-            } else {
-                // If this playlist doesn't exist in our library,
-                // just assume that we can't edit it since we probably
-                // searched for it or something
-                false
-            }
-        };
-
-        if should_show {
-            menu = menu.entry(
-                MenuItem::new(
-                    LocalizedString::new("menu-item-remove-from-playlist")
-                        .with_placeholder("Remove from Current Playlist"),
-                )
-                .command(playlist::REMOVE_TRACK.with(PlaylistRemoveTrack {
-                    link: playlist.to_owned(),
-                    track_uri: format!("spotify:track:{}", track.id.0.to_base62()).into(),
-                })),
-            );
-        }
-    }
-
     menu = menu.entry(
         MenuItem::new(
-            LocalizedString::new("menu-item-add-to-queue").with_placeholder("Add Track to Queue"),
+            LocalizedString::new("menu-item-add-to-queue")
+                .with_placeholder("Добавить трек в очередь"),
         )
         // PlayerCommand
         .command(cmd::ADD_TO_QUEUE.with((
@@ -371,28 +563,15 @@ pub fn track_menu(
                 origin: origin.clone(),
             },
             PlaybackItem {
-                item_id: ItemId::from_base62(&String::from(track.id), ItemIdType::Track).unwrap(),
+                item_id: track.id.0,
                 norm_level: NormalizationLevel::Track,
             },
         ))),
     );
 
-    let mut playlist_menu = Menu::new(
-        LocalizedString::new("menu-item-add-to-playlist").with_placeholder("Add to Playlist"),
-    );
-    for playlist in library.writable_playlists() {
-        playlist_menu = playlist_menu.entry(
-            MenuItem::new(
-                LocalizedString::new("menu-item-save-to-playlist")
-                    .with_placeholder(format!("{}", playlist.name)),
-            )
-            .command(playlist::ADD_TRACK.with(PlaylistAddTrack {
-                link: playlist.link(),
-                track_id: track.id,
-            })),
-        );
+    if track.id.0.id_type == ItemIdType::Track {
+        menu = menu.entry(playlist_track_menu(track, library, origin));
     }
-    menu = menu.entry(playlist_menu);
 
     menu
 }

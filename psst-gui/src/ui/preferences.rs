@@ -16,14 +16,25 @@ use druid::{
         Button, Controller, CrossAxisAlignment, Flex, Label, LineBreaking, MainAxisAlignment,
         RadioGroup, SizedBox, Slider, TextBox, ViewSwitcher,
     },
-    Color, Data, Env, Event, EventCtx, Insets, Lens, LensExt, LifeCycle, LifeCycleCtx, Selector,
-    Widget, WidgetExt,
+    Data, Env, Event, EventCtx, Insets, Lens, LensExt, LifeCycle, LifeCycleCtx, Selector, Widget,
+    WidgetExt,
 };
 use psst_core::{connection::Credentials, lastfm, oauth, session::SessionConfig};
 
 use super::{icons::SvgIcon, theme};
 
 const CLEAR_CACHE: Selector = Selector::new("app.preferences.clear-cache");
+pub const CHANGE_VLESS: Selector<Option<String>> = Selector::new("app.preferences.change-vless");
+
+pub fn change_vless(link: Option<String>) -> Result<String, String> {
+    #[cfg(windows)]
+    return crate::vless::change_profile(link);
+    #[cfg(not(windows))]
+    {
+        let _ = link;
+        Err("VLESS доступен в Windows.".into())
+    }
+}
 
 // Helper function for creating a labeled input row
 fn make_input_row<L>(
@@ -93,7 +104,8 @@ pub fn preferences_widget() -> impl Widget<AppState> {
                         account_tab_widget(AccountTab::InPreferences).boxed()
                     }
                     PreferencesTab::Cache => cache_tab_widget().boxed(),
-                    PreferencesTab::About => about_tab_widget().boxed(),
+                    #[cfg(windows)]
+                    PreferencesTab::Resources => super::resources::widget().boxed(),
                 },
             )
             .padding(theme::grid(4.0))
@@ -129,32 +141,33 @@ pub fn preferences_widget() -> impl Widget<AppState> {
 }
 
 fn tabs_widget() -> impl Widget<AppState> {
-    Flex::row()
+    let tabs = Flex::row()
         .must_fill_main_axis(true)
         .main_axis_alignment(MainAxisAlignment::Center)
         .with_child(tab_link_widget(
-            "General",
+            "Основные",
             &icons::PREFERENCES,
             PreferencesTab::General,
         ))
         .with_default_spacer()
         .with_child(tab_link_widget(
-            "Account",
+            "Аккаунт",
             &icons::ACCOUNT,
             PreferencesTab::Account,
         ))
         .with_default_spacer()
         .with_child(tab_link_widget(
-            "Cache",
+            "Кэш",
             &icons::STORAGE,
             PreferencesTab::Cache,
-        ))
-        .with_default_spacer()
-        .with_child(tab_link_widget(
-            "About",
-            &icons::HEART,
-            PreferencesTab::About,
-        ))
+        ));
+    #[cfg(windows)]
+    let tabs = tabs.with_default_spacer().with_child(tab_link_widget(
+        "Ресурсы",
+        &icons::RESOURCES,
+        PreferencesTab::Resources,
+    ));
+    tabs
 }
 
 fn tab_link_widget(
@@ -185,10 +198,10 @@ fn general_tab_widget() -> impl Widget<AppState> {
 
     // Theme
     col = col
-        .with_child(Label::new("Theme").with_font(theme::UI_FONT_MEDIUM))
+        .with_child(Label::new("Тема").with_font(theme::UI_FONT_MEDIUM))
         .with_spacer(theme::grid(2.0))
         .with_child(
-            RadioGroup::column(vec![("Light", Theme::Light), ("Dark", Theme::Dark)])
+            RadioGroup::column(vec![("Светлая", Theme::Light), ("Тёмная", Theme::Dark)])
                 .lens(AppState::config.then(Config::theme)),
         );
 
@@ -196,21 +209,70 @@ fn general_tab_widget() -> impl Widget<AppState> {
 
     // Show track covers
     col = col.with_child(
-        Checkbox::new("Show album covers for tracks")
+        Checkbox::new("Показывать обложки в списке треков")
             .lens(AppState::config.then(Config::show_track_cover)),
     );
 
     col = col.with_spacer(theme::grid(3.0));
 
+    #[cfg(windows)]
+    {
+        col = col
+            .with_child(Label::new("Сеть").with_font(theme::UI_FONT_MEDIUM))
+            .with_spacer(theme::grid(1.0))
+            .with_child(
+                Flex::row()
+                    .with_child(
+                        Button::new("Вставить ссылку VLESS и включить")
+                            .on_click(|ctx, data: &mut AppState, _| {
+                                let clipboard =
+                                    druid::Application::global().clipboard().get_string();
+                                if let Some(link) = clipboard.filter(|value| {
+                                    value.len() <= 8192 && value.trim().starts_with("vless://")
+                                }) {
+                                    ctx.submit_command(CHANGE_VLESS.with(Some(link)));
+                                } else {
+                                    data.preferences.vless_status =
+                                        Some("Скопируйте ссылку vless:// в буфер обмена.".into());
+                                }
+                            })
+                            .disabled_if(|data, _| data.preferences.vless_pending),
+                    )
+                    .with_default_spacer()
+                    .with_child(
+                        Button::new("Отключить VLESS")
+                            .on_click(|ctx, _, _| ctx.submit_command(CHANGE_VLESS.with(None)))
+                            .disabled_if(|data: &AppState, _| {
+                                data.preferences.vless_pending || !crate::vless::enabled()
+                            }),
+                    ),
+            )
+            .with_spacer(theme::grid(1.0))
+            .with_child(
+                Label::dynamic(|data: &AppState, _| {
+                    data.preferences.vless_status.clone().unwrap_or_else(|| {
+                        if crate::vless::enabled() {
+                            "VLESS включён".into()
+                        } else {
+                            "VLESS отключён".into()
+                        }
+                    })
+                })
+                .with_text_color(theme::PLACEHOLDER_COLOR)
+                .with_line_break_mode(LineBreaking::WordWrap),
+            )
+            .with_spacer(theme::grid(3.0));
+    }
+
     // Audio quality
     col = col
-        .with_child(Label::new("Audio quality").with_font(theme::UI_FONT_MEDIUM))
+        .with_child(Label::new("Качество звука").with_font(theme::UI_FONT_MEDIUM))
         .with_spacer(theme::grid(2.0))
         .with_child(
             RadioGroup::column(vec![
-                ("Low (96kbit)", AudioQuality::Low),
-                ("Normal (160kbit)", AudioQuality::Normal),
-                ("High (320kbit)", AudioQuality::High),
+                ("Низкое (96 кбит/с)", AudioQuality::Low),
+                ("Обычное (160 кбит/с)", AudioQuality::Normal),
+                ("Высокое (320 кбит/с)", AudioQuality::High),
             ])
             .lens(AppState::config.then(Config::audio_quality)),
         );
@@ -219,7 +281,7 @@ fn general_tab_widget() -> impl Widget<AppState> {
 
     // Sliders
     col = col
-        .with_child(Label::new("Slider Scrolling").with_font(theme::UI_FONT_MEDIUM))
+        .with_child(Label::new("Настройка прокрутки").with_font(theme::UI_FONT_MEDIUM))
         .with_spacer(theme::grid(2.0))
         .with_child(
             Flex::row()
@@ -238,13 +300,13 @@ fn general_tab_widget() -> impl Widget<AppState> {
                     ),
                 )
                 .with_spacer(theme::grid(0.5))
-                .with_child(Label::new("Sensitivity")),
+                .with_child(Label::new("Чувствительность")),
         );
 
     col = col.with_spacer(theme::grid(3.0));
 
     col = col
-        .with_child(Label::new("Seek Duration").with_font(theme::UI_FONT_MEDIUM))
+        .with_child(Label::new("Шаг перемотки").with_font(theme::UI_FONT_MEDIUM))
         .with_spacer(theme::grid(2.0))
         .with_child(
             Flex::row()
@@ -260,7 +322,8 @@ fn general_tab_widget() -> impl Widget<AppState> {
 
     col = col
         .with_child(
-            Label::new("Max Loaded Tracks (requires restart)").with_font(theme::UI_FONT_MEDIUM),
+            Label::new("Максимум загружаемых треков (требуется перезапуск)")
+                .with_font(theme::UI_FONT_MEDIUM),
         )
         .with_spacer(theme::grid(2.0))
         .with_child(
@@ -361,7 +424,7 @@ fn account_tab_widget(tab: AccountTab) -> impl Widget<AppState> {
 
     if matches!(tab, AccountTab::InPreferences) {
         col = col
-            .with_child(Label::new("Spotify Account").with_font(theme::UI_FONT_MEDIUM))
+            .with_child(Label::new("Аккаунт Spotify").with_font(theme::UI_FONT_MEDIUM))
             .with_spacer(theme::grid(2.0));
     }
 
@@ -375,7 +438,7 @@ fn account_tab_widget(tab: AccountTab) -> impl Widget<AppState> {
                 Flex::column()
                     .cross_axis_alignment(CrossAxisAlignment::Start)
                     .with_child(
-                        Label::new("Spotify Developer Client ID").with_font(theme::UI_FONT_MEDIUM),
+                        Label::new("Client ID приложения Spotify").with_font(theme::UI_FONT_MEDIUM),
                     )
                     .with_spacer(theme::grid(1.0))
                     .with_child(
@@ -389,7 +452,7 @@ fn account_tab_widget(tab: AccountTab) -> impl Widget<AppState> {
                     .with_spacer(theme::grid(1.0))
                     .with_child(
                         TextBox::new()
-                            .with_placeholder("Paste your Client ID here")
+                            .with_placeholder("Вставьте Client ID")
                             .fix_width(theme::grid(40.0))
                             .lens(AppState::config.then(Config::webapi_client_id).map(
                                 |opt: &Option<String>| opt.clone().unwrap_or_default(),
@@ -410,13 +473,13 @@ fn account_tab_widget(tab: AccountTab) -> impl Widget<AppState> {
             |data: &AppState, _| data.config.has_credentials(),
             |is_logged_in, _, _| {
                 if *is_logged_in {
-                    Button::new("Log Out")
+                    Button::new("Выйти из аккаунта")
                         .on_left_click(|ctx, _, _, _| {
                             ctx.submit_command(cmd::LOG_OUT);
                         })
                         .boxed()
                 } else {
-                    Button::new("Log in with Spotify")
+                    Button::new("Войти через Spotify")
                         .on_click(|ctx, _data: &mut AppState, _| {
                             ctx.submit_command(Authenticate::SPOTIFY_REQUEST);
                         })
@@ -427,7 +490,7 @@ fn account_tab_widget(tab: AccountTab) -> impl Widget<AppState> {
         .with_spacer(theme::grid(1.0))
         .with_child(
             Async::new(
-                || Label::new("Logging in...").with_text_size(theme::TEXT_SIZE_SMALL),
+                || Label::new("Выполняется вход…").with_text_size(theme::TEXT_SIZE_SMALL),
                 // Spotify Success Arm: Show nothing
                 || SizedBox::empty().boxed(),
                 || {
@@ -447,10 +510,10 @@ fn account_tab_widget(tab: AccountTab) -> impl Widget<AppState> {
     if matches!(tab, AccountTab::InPreferences) {
         col = col
             .with_spacer(theme::grid(2.0))
-            .with_child(Label::new("Last.fm Account").with_font(theme::UI_FONT_MEDIUM))
+            .with_child(Label::new("Аккаунт Last.fm").with_font(theme::UI_FONT_MEDIUM))
             .with_spacer(theme::grid(1.0))
             .with_child(
-                Label::new("Connect your Last.fm account to scrobble tracks you listen to.")
+                Label::new("Подключите Last.fm, чтобы сохранять историю прослушиваний.")
                     .with_text_color(theme::PLACEHOLDER_COLOR)
                     .with_line_break_mode(LineBreaking::WordWrap),
             )
@@ -477,12 +540,12 @@ fn lastfm_connected_view() -> impl Widget<AppState> {
         .with_child(
             Flex::row()
                 .with_child(
-                    Checkbox::new("Toggle scrobbling")
+                    Checkbox::new("Сохранять историю прослушиваний")
                         .lens(AppState::config.then(Config::lastfm_enable))
                         .padding((0.0, 0.0, theme::grid(1.0), 0.0)),
                 )
                 .with_child(
-                    Button::new("Disconnect").on_click(|_ctx, data: &mut AppState, _| {
+                    Button::new("Отключить").on_click(|_ctx, data: &mut AppState, _| {
                         data.config.lastfm_session_key = None;
                         data.config.lastfm_api_key = None;
                         data.config.lastfm_api_secret = None;
@@ -516,7 +579,7 @@ fn lastfm_disconnected_view() -> impl Widget<AppState> {
         .with_spacer(theme::grid(2.0))
         .with_child(
             Flex::row() // Put buttons in a row
-                .with_child(Button::new("Connect Last.fm Account").on_click(
+                .with_child(Button::new("Подключить Last.fm").on_click(
                     |ctx, data: &mut AppState, _| {
                         // Check temporary input fields before proceeding
                         let key_input = &data.preferences.auth.lastfm_api_key_input;
@@ -531,7 +594,7 @@ fn lastfm_disconnected_view() -> impl Widget<AppState> {
                     },
                 ))
                 .with_spacer(theme::grid(1.0))
-                .with_child(Button::new("Request API Key").on_click(|_, _, _| {
+                .with_child(Button::new("Получить ключ API").on_click(|_, _, _| {
                     open::that("https://www.last.fm/api/account/create").ok();
                 })),
         )
@@ -883,7 +946,7 @@ fn cache_tab_widget() -> impl Widget<AppState> {
     let mut col = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
 
     col = col
-        .with_child(Label::new("Location").with_font(theme::UI_FONT_MEDIUM))
+        .with_child(Label::new("Расположение").with_font(theme::UI_FONT_MEDIUM))
         .with_spacer(theme::grid(2.0))
         .with_child(
             Label::dynamic(|_, _| {
@@ -897,13 +960,13 @@ fn cache_tab_widget() -> impl Widget<AppState> {
     col = col.with_spacer(theme::grid(3.0));
 
     col = col
-        .with_child(Label::new("Size").with_font(theme::UI_FONT_MEDIUM))
+        .with_child(Label::new("Размер").with_font(theme::UI_FONT_MEDIUM))
         .with_spacer(theme::grid(2.0))
         .with_child(Label::dynamic(
             |preferences: &Preferences, _| match preferences.cache_size {
                 Promise::Empty | Promise::Rejected { .. } => "Unknown".to_string(),
-                Promise::Deferred { .. } => "Computing...".to_string(),
-                Promise::Resolved { val: 0, .. } => "Empty".to_string(),
+                Promise::Deferred { .. } => "Подсчёт…".to_string(),
+                Promise::Resolved { val: 0, .. } => "Пусто".to_string(),
                 Promise::Resolved { val, .. } => {
                     format!("{:.2} MB", val as f64 / 1e6_f64)
                 }
@@ -913,38 +976,10 @@ fn cache_tab_widget() -> impl Widget<AppState> {
     // Clear cache button
     col = col
         .with_spacer(theme::grid(2.0))
-        .with_child(Button::new("Clear Cache").on_left_click(|ctx, _, _, _| {
+        .with_child(Button::new("Очистить кэш").on_left_click(|ctx, _, _, _| {
             ctx.submit_command(CLEAR_CACHE);
         }));
 
     col.controller(CacheController::new())
         .lens(AppState::preferences)
-}
-
-fn about_tab_widget() -> impl Widget<AppState> {
-    // Build Info
-    let commit_hash = Flex::row()
-        .with_child(Label::new("Commit Hash:   "))
-        .with_child(Label::new(psst_core::GIT_VERSION).with_text_color(theme::DISABLED_TEXT_COLOR));
-
-    let build_time = Flex::row()
-        .with_child(Label::new("Build time:   "))
-        .with_child(Label::new(psst_core::BUILD_TIME).with_text_color(theme::DISABLED_TEXT_COLOR));
-
-    let remote_url = Flex::row().with_child(Label::new("Source:   ")).with_child(
-        Label::new(psst_core::REMOTE_URL)
-            .with_text_color(Color::rgb8(138, 180, 248))
-            .on_left_click(|_, _, _, _| {
-                open::that(psst_core::REMOTE_URL).ok();
-            }),
-    );
-
-    Flex::column()
-        .cross_axis_alignment(CrossAxisAlignment::Start)
-        .must_fill_main_axis(true)
-        .with_child(Label::new("Build Info").with_font(theme::UI_FONT_MEDIUM))
-        .with_spacer(theme::grid(2.0))
-        .with_child(commit_hash)
-        .with_child(build_time)
-        .with_child(remote_url)
 }

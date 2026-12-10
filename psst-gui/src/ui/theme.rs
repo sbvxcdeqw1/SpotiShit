@@ -1,4 +1,7 @@
-use druid::{Color, Env, FontDescriptor, FontFamily, FontWeight, Insets, Key, Size};
+use druid::{
+    widget::{Container, Label, LabelText, LineBreaking},
+    Color, Data, Env, FontDescriptor, FontFamily, FontWeight, Insets, Key, Size, Widget, WidgetExt,
+};
 
 pub use druid::theme::*;
 
@@ -9,6 +12,8 @@ pub fn grid(m: f64) -> f64 {
 }
 
 pub const GRID: f64 = 8.0;
+pub const NOW_PLAYING_ART_SIZE: f64 = 180.0;
+pub const NOW_PLAYING_ART_RADIUS: f64 = 12.0;
 
 pub const GREY_000: Key<Color> = Key::new("app.grey_000");
 pub const GREY_100: Key<Color> = Key::new("app.grey_100");
@@ -20,6 +25,11 @@ pub const GREY_600: Key<Color> = Key::new("app.grey_600");
 pub const GREY_700: Key<Color> = Key::new("app.grey_700");
 pub const BLUE_100: Key<Color> = Key::new("app.blue_100");
 pub const BLUE_200: Key<Color> = Key::new("app.blue_200");
+pub const PLAYER_SURFACE: Key<Color> = Key::new("app.player-surface");
+pub const PLAYER_ACCENT: Key<Color> = Key::new("app.player-accent");
+pub const PLAYER_TRACK: Key<Color> = Key::new("app.player-track");
+pub const PLAYER_ON_ACCENT: Key<Color> = Key::new("app.player-on-accent");
+pub const HERO_SURFACE: Key<Color> = Key::new("app.hero-surface");
 
 pub const RED: Key<Color> = Key::new("app.red");
 
@@ -42,7 +52,29 @@ pub const LINK_HOT_COLOR: Key<Color> = Key::new("app.link-hot-color");
 pub const LINK_ACTIVE_COLOR: Key<Color> = Key::new("app.link-active-color");
 pub const LINK_COLD_COLOR: Key<Color> = Key::new("app.link-cold-color");
 
+pub fn page_title<T: Data>(text: impl Into<LabelText<T>>) -> Label<T> {
+    Label::new(text)
+        .with_font(FontDescriptor::new(FontFamily::SYSTEM_UI).with_weight(FontWeight::BOLD))
+        .with_text_size(34.0)
+        .with_line_break_mode(LineBreaking::WordWrap)
+}
+
+pub fn section_title<T: Data>(text: impl Into<LabelText<T>>) -> Label<T> {
+    Label::new(text)
+        .with_font(FontDescriptor::new(FontFamily::SYSTEM_UI).with_weight(FontWeight::BOLD))
+        .with_text_size(20.0)
+}
+
+pub fn panel<T: Data>(content: impl Widget<T> + 'static, surface: Key<Color>) -> impl Widget<T> {
+    Container::new(content.padding(24.0).expand_width())
+        .background(surface)
+        .rounded(18.0)
+}
+
 pub fn setup(env: &mut Env, state: &AppState) {
+    #[cfg(windows)]
+    set_native_menu_theme(state.config.theme);
+
     match state.config.theme {
         Theme::Light => setup_light_theme(env),
         Theme::Dark => setup_dark_theme(env),
@@ -80,7 +112,7 @@ pub fn setup(env: &mut Env, state: &AppState) {
     env.set(CURSOR_COLOR, env.get(GREY_000));
 
     env.set(PROGRESS_BAR_RADIUS, 4.0);
-    env.set(BUTTON_BORDER_RADIUS, 4.0);
+    env.set(BUTTON_BORDER_RADIUS, 10.0);
     env.set(BUTTON_BORDER_WIDTH, 1.0);
 
     env.set(
@@ -97,7 +129,7 @@ pub fn setup(env: &mut Env, state: &AppState) {
         UI_FONT_MONO,
         FontDescriptor::new(FontFamily::MONOSPACE).with_size(13.0),
     );
-    env.set(TEXT_SIZE_SMALL, 11.0);
+    env.set(TEXT_SIZE_SMALL, 12.0);
     env.set(TEXT_SIZE_NORMAL, 13.0);
     env.set(TEXT_SIZE_LARGE, 16.0);
 
@@ -105,7 +137,7 @@ pub fn setup(env: &mut Env, state: &AppState) {
     env.set(WIDE_WIDGET_WIDTH, grid(12.0));
     env.set(BORDERED_WIDGET_HEIGHT, grid(4.0));
 
-    env.set(TEXTBOX_BORDER_RADIUS, 4.0);
+    env.set(TEXTBOX_BORDER_RADIUS, 8.0);
     env.set(TEXTBOX_BORDER_WIDTH, 1.0);
     env.set(TEXTBOX_INSETS, Insets::uniform_xy(grid(1.2), grid(1.0)));
 
@@ -124,8 +156,53 @@ pub fn setup(env: &mut Env, state: &AppState) {
 
     env.set(MENU_BUTTON_BG_ACTIVE, env.get(GREY_500));
     env.set(MENU_BUTTON_BG_INACTIVE, env.get(GREY_600));
-    env.set(MENU_BUTTON_FG_ACTIVE, env.get(GREY_000));
+    env.set(MENU_BUTTON_FG_ACTIVE, env.get(PLAYER_ACCENT));
     env.set(MENU_BUTTON_FG_INACTIVE, env.get(GREY_100));
+}
+
+#[cfg(windows)]
+fn set_native_menu_theme(theme: Theme) {
+    use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    use std::{cell::Cell, sync::OnceLock};
+
+    type SetAppMode = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenus = unsafe extern "system" fn();
+    type Version = unsafe extern "system" fn(*mut u32, *mut u32, *mut u32);
+    static FUNCTIONS: OnceLock<Option<(Library, SetAppMode, FlushMenus)>> = OnceLock::new();
+    thread_local! {
+        static APPLIED: Cell<Option<Theme>> = const { Cell::new(None) };
+    }
+
+    if APPLIED.with(|applied| applied.get() == Some(theme)) {
+        return;
+    }
+    let Some((_, set_app_mode, flush_menus)) = FUNCTIONS.get_or_init(|| unsafe {
+        let ntdll = Library::load_with_flags("ntdll.dll", LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let version = ntdll.get::<Version>(b"RtlGetNtVersionNumbers\0").ok()?;
+        let (mut major, mut minor, mut build) = (0, 0, 0);
+        version(&mut major, &mut minor, &mut build);
+        // Earlier Windows versions use a different signature for ordinal 135.
+        if (major, build & 0x0fff_ffff) < (10, 18362) {
+            return None;
+        }
+        let library = Library::load_with_flags("uxtheme.dll", LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let set_app_mode = *library.get_ordinal::<SetAppMode>(135).ok()?;
+        let flush_menus = *library.get_ordinal::<FlushMenus>(136).ok()?;
+        Some((library, set_app_mode, flush_menus))
+    }) else {
+        return;
+    };
+    const FORCE_DARK: i32 = 2;
+    const FORCE_LIGHT: i32 = 3;
+    unsafe {
+        set_app_mode(if theme == Theme::Dark {
+            FORCE_DARK
+        } else {
+            FORCE_LIGHT
+        });
+        flush_menus();
+    }
+    APPLIED.with(|applied| applied.set(Some(theme)));
 }
 
 fn setup_light_theme(env: &mut Env) {
@@ -137,8 +214,13 @@ fn setup_light_theme(env: &mut Env) {
     env.set(GREY_500, Color::from_rgba32_u32(0xe5e6e7ff));
     env.set(GREY_600, Color::from_rgba32_u32(0xf5f6f7ff));
     env.set(GREY_700, Color::from_rgba32_u32(0xffffffff));
-    env.set(BLUE_100, Color::rgb8(0x5c, 0xc4, 0xff));
-    env.set(BLUE_200, Color::rgb8(0x00, 0x8d, 0xdd));
+    env.set(BLUE_100, Color::rgb8(0xbe, 0x9a, 0xed));
+    env.set(BLUE_200, Color::rgb8(0x75, 0x42, 0xca));
+    env.set(PLAYER_SURFACE, Color::rgb8(0xf1, 0xec, 0xfa));
+    env.set(PLAYER_ACCENT, Color::rgb8(0x60, 0x32, 0xb3));
+    env.set(PLAYER_TRACK, Color::rgb8(0x7a, 0x84, 0x9a));
+    env.set(PLAYER_ON_ACCENT, Color::WHITE);
+    env.set(HERO_SURFACE, Color::rgb8(0xee, 0xe7, 0xfb));
 
     env.set(RED, Color::rgba8(0xEB, 0x57, 0x57, 0xFF));
 
@@ -151,17 +233,22 @@ fn setup_dark_theme(env: &mut Env) {
     env.set(GREY_000, Color::grey8(0xff));
     env.set(GREY_100, Color::grey8(0xf2));
     env.set(GREY_200, Color::grey8(0xe0));
-    env.set(GREY_300, Color::grey8(0xbd));
-    env.set(GREY_400, Color::grey8(0x82));
-    env.set(GREY_500, Color::grey8(0x4f));
-    env.set(GREY_600, Color::grey8(0x33));
-    env.set(GREY_700, Color::grey8(0x28));
-    env.set(BLUE_100, Color::rgb8(0x00, 0x8d, 0xdd));
-    env.set(BLUE_200, Color::rgb8(0x5c, 0xc4, 0xff));
+    env.set(GREY_300, Color::rgb8(0xbd, 0xb6, 0xcb));
+    env.set(GREY_400, Color::rgb8(0xa6, 0x9d, 0xb2));
+    env.set(GREY_500, Color::rgb8(0x32, 0x28, 0x41));
+    env.set(GREY_600, Color::rgb8(0x1b, 0x17, 0x24));
+    env.set(GREY_700, Color::rgb8(0x11, 0x0f, 0x17));
+    env.set(BLUE_100, Color::rgb8(0x98, 0x65, 0xdc));
+    env.set(BLUE_200, Color::rgb8(0xd0, 0xab, 0xff));
+    env.set(PLAYER_SURFACE, Color::rgb8(0x21, 0x1a, 0x2c));
+    env.set(PLAYER_ACCENT, Color::rgb8(0xd0, 0xab, 0xff));
+    env.set(PLAYER_TRACK, Color::rgb8(0x77, 0x69, 0x8c));
+    env.set(PLAYER_ON_ACCENT, Color::rgb8(0x27, 0x16, 0x42));
+    env.set(HERO_SURFACE, Color::rgb8(0x29, 0x1e, 0x3a));
 
     env.set(RED, Color::rgba8(0xEB, 0x57, 0x57, 0xFF));
 
-    env.set(LINK_HOT_COLOR, Color::rgba(1.0, 1.0, 1.0, 0.05));
-    env.set(LINK_ACTIVE_COLOR, Color::rgba(1.0, 1.0, 1.0, 0.025));
+    env.set(LINK_HOT_COLOR, Color::rgba8(0xcc, 0xba, 0xf8, 0x16));
+    env.set(LINK_ACTIVE_COLOR, Color::rgba8(0xcc, 0xba, 0xf8, 0x32));
     env.set(LINK_COLD_COLOR, Color::rgba(1.0, 1.0, 1.0, 0.0));
 }

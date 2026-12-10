@@ -74,32 +74,32 @@ pub fn saved_tracks_widget() -> impl Widget<AppState> {
     .on_command_async(
         SAVE_TRACK,
         |t| WebApi::global().save_track(&t.id.0.to_base62()),
-        |_, data, t| {
-            data.with_library_mut(|library| {
-                library.add_track(t);
-            });
-        },
-        |_, data, (_, r)| {
+        |_, _, _| {},
+        |_, data, (track, r)| {
             if let Err(err) = r {
-                data.error_alert(err);
+                data.error_alert(format!("Could not save track: {err}"));
             } else {
-                data.info_alert("Track added to library.")
+                if !data.library.contains_track(&track) {
+                    data.with_library_mut(|library| library.add_track(track));
+                }
+                data.info_alert("Трек добавлен в медиатеку.")
             }
         },
     )
     .on_command_async(
         UNSAVE_TRACK,
         |i| WebApi::global().unsave_track(&i.0.to_base62()),
-        |_, data, i| {
-            data.with_library_mut(|library| {
-                library.remove_track(&i);
-            });
-        },
-        |_, data, (_, r)| {
-            if let Err(err) = r {
-                data.error_alert(err);
-            } else {
-                data.info_alert("Track removed from library.")
+        |_, _, _| {},
+        |_, data, (track_id, r)| {
+            match r {
+                Ok(()) => {
+                    data.with_library_mut(|library| library.remove_track(&track_id));
+                    data.info_alert("Трек удалён из медиатеки.");
+                }
+                Err(crate::error::Error::WebApiStatus(403)) => {
+                    data.error_alert("Spotify refused to edit Liked Songs (403). Check whether the app has access to modify your library.");
+                }
+                Err(err) => data.error_alert(format!("Could not remove track from Liked Songs: {err}")),
             }
         },
     )
@@ -144,7 +144,7 @@ pub fn saved_albums_widget() -> impl Widget<AppState> {
             if let Err(err) = r {
                 data.error_alert(err);
             } else {
-                data.info_alert("Album added to library.");
+                data.info_alert("Альбом добавлен в медиатеку.");
             }
         },
     )
@@ -160,7 +160,7 @@ pub fn saved_albums_widget() -> impl Widget<AppState> {
             if let Err(err) = r {
                 data.error_alert(err);
             } else {
-                data.info_alert("Album removed from library.");
+                data.info_alert("Альбом удалён из медиатеки.");
             }
         },
     )

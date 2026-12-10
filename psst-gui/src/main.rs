@@ -6,7 +6,12 @@ mod controller;
 mod data;
 mod delegate;
 mod error;
+mod soloist;
 mod ui;
+#[cfg(windows)]
+mod updates;
+#[cfg(windows)]
+mod vless;
 mod webapi;
 mod widget;
 
@@ -32,6 +37,17 @@ fn main() {
             .write_style(ENV_LOG_STYLE),
     )
     .init();
+
+    #[cfg(windows)]
+    if let Err(error) = soloist::process_job_name() {
+        log::error!("{error}");
+    }
+
+    #[cfg(windows)]
+    if let Err(error) = vless::prepare() {
+        vless::show_startup_error(&error);
+        return;
+    }
 
     // Load configuration
     let config = Config::load().unwrap_or_default();
@@ -75,8 +91,8 @@ fn main() {
         delegate = Delegate::with_main(window.id);
         launcher = AppLauncher::with_window(window).configure_env(ui::theme::setup);
 
-        // Load user's local tracks for the WebApi.
-        WebApi::global().load_local_tracks(state.config.username().unwrap());
+        let username = state.config.username().unwrap().to_owned();
+        std::thread::spawn(move || WebApi::global().load_local_tracks(&username));
     } else {
         // No configured credentials, open the account setup.
         let window = ui::account_setup_window();
