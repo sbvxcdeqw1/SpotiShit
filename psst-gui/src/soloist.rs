@@ -405,7 +405,7 @@ mod windows_job {
                     JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
                     QueryInformationJobObject, SetInformationJobObject,
                     JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 },
                 Threading::{
                     GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -521,7 +521,8 @@ mod windows_job {
             let job = unsafe { CreateJobObjectW(None, &HSTRING::from(&name))? };
             let handle = unsafe { OwnedHandle::from_raw_handle(job.0) };
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
             unsafe {
                 SetInformationJobObject(
                     job,
@@ -529,8 +530,8 @@ mod windows_job {
                     (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                     std::mem::size_of_val(&limits) as u32,
                 )?;
-                // Every child Psst creates inherits this job. The process owns the
-                // only long-lived handle, so closing or terminating Psst reaps it.
+                // Helpers inherit this job. The updater explicitly launches the
+                // installer outside it so installation can continue after quit.
                 AssignProcessToJobObject(job, GetCurrentProcess())?;
             }
             Ok(Self {

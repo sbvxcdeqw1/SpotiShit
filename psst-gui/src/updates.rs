@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{Read, Write},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -13,6 +14,7 @@ use druid::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use windows::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
 
 use crate::{
     cmd,
@@ -194,8 +196,11 @@ fn open_installer(path: &Path) -> std::io::Result<()> {
     let windows = std::env::var_os("SystemRoot")
         .ok_or_else(|| std::io::Error::other("Не найдена системная папка Windows."))?;
     Command::new(PathBuf::from(windows).join("System32").join("msiexec.exe"))
+        .creation_flags(CREATE_BREAKAWAY_FROM_JOB.0)
         .arg("/i")
         .arg(path)
+        .args(["/norestart", "/L*v"])
+        .arg(path.with_extension("log"))
         .spawn()?;
     Ok(())
 }
