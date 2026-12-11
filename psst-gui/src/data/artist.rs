@@ -18,6 +18,7 @@ pub struct ArtistTracks {
     pub artist: ArtistLink,
     pub tracks: Vector<Arc<Track>>,
     pub failed_releases: usize,
+    pub loading: bool,
 }
 
 #[derive(Clone, Data, Lens, Deserialize)]
@@ -125,8 +126,9 @@ impl From<ArtistLinkFields> for ArtistLink {
 
 fn localized_artist_name(id: &str, name: Arc<str>) -> Arc<str> {
     match (id, name.as_ref()) {
-        // Cyrillic credit used on the artist's official release of «Снег».
         ("7wb9PPpmdyZ1MTPRXLtIxE", "9 Gramm") => "9 Грамм".into(),
+        ("7as5DY4Rz9jac9tgoTrj9H", "Basta") => "Баста".into(),
+        ("3gmRhbUWDRrYqk6EHnckrA", "Gorod 312") => "Город 312".into(),
         _ => name,
     }
 }

@@ -3,11 +3,13 @@ use std::{
     ffi::c_void,
     rc::Rc,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use druid::{
     BoxConstraints, Env, Event, EventCtx, ExtEventSink, LayoutCtx, LifeCycle, LifeCycleCtx,
-    PaintCtx, Point, Rect, RenderContext, Selector, Size, UpdateCtx, Widget, WidgetPod,
+    PaintCtx, Point, Rect, RenderContext, Selector, Size, TimerToken, UpdateCtx, Widget, WidgetId,
+    WidgetPod, WindowHandle,
 };
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
 use webview2_com::{
@@ -37,6 +39,7 @@ use crate::data::{AppState, Config, PlaybackState};
 
 const CANVAS_UPDATED: Selector = Selector::new("canvas.updated");
 pub(super) const CANVAS_WHEEL: Selector<f64> = Selector::new("canvas.wheel");
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn preview<W: Widget<AppState>>(
     cover: W,
@@ -48,6 +51,7 @@ pub fn preview<W: Widget<AppState>>(
         controller: Default::default(),
         page: Rc::new(CanvasPage::default()),
         sent_media_state: None,
+        idle_timer: None,
         hwnd: HWND::default(),
         host: HWND::default(),
         host_bounds: None,
@@ -82,6 +86,7 @@ struct Canvas<W> {
     controller: Rc<RefCell<Option<ICoreWebView2Controller>>>,
     page: Rc<CanvasPage>,
     sent_media_state: Option<(u32, bool)>,
+    idle_timer: Option<TimerToken>,
     hwnd: HWND,
     host: HWND,
     host_bounds: Option<RECT>,
@@ -105,6 +110,16 @@ impl<W> Drop for Canvas<W> {
 
 impl<W: Widget<AppState>> Widget<AppState> for Canvas<W> {
     fn event(&mut self, ctx: &mut EventCtx, event: &Event, data: &mut AppState, env: &Env) {
+        if let Event::Timer(token) = event {
+            if self.idle_timer == Some(*token) {
+                self.idle_timer = None;
+                if self.source.is_none() {
+                    self.close_webview();
+                }
+                ctx.set_handled();
+                return;
+            }
+        }
         if let Event::Command(command) = event {
             if command.is(CANVAS_UPDATED) {
                 if self.in_sidebar {
@@ -140,8 +155,8 @@ impl<W: Widget<AppState>> Widget<AppState> for Canvas<W> {
                 .expanded
                 .set(self.in_sidebar && data.canvas_expanded);
             self.sync_source(data);
-            if let Err(error) = self.start(ctx) {
-                log::warn!("Canvas WebView: {error}");
+            if self.source.is_some() {
+                self.ensure_webview(ctx.window(), ctx.get_external_handle(), ctx.widget_id());
             }
         }
     }
@@ -153,6 +168,12 @@ impl<W: Widget<AppState>> Widget<AppState> for Canvas<W> {
         }
         if self.sync_source(data) {
             self.set_host_bounds(None);
+            if self.source.is_some() {
+                self.idle_timer = None;
+                self.ensure_webview(ctx.window(), ctx.get_external_handle(), ctx.widget_id());
+            } else if !self.host.0.is_null() {
+                self.idle_timer = Some(ctx.request_timer(IDLE_TIMEOUT));
+            }
             ctx.request_layout();
             ctx.request_paint();
         }
@@ -348,6 +369,33 @@ fn create_environment() -> Result<CreateEnvironment, String> {
 }
 
 impl<W> Canvas<W> {
+    fn ensure_webview(&mut self, window: &WindowHandle, sink: ExtEventSink, target: WidgetId) {
+        if self.host.0.is_null() {
+            if let Err(error) = self.start(window, sink, target) {
+                log::warn!("Canvas WebView: {error}");
+                self.close_webview();
+            }
+        }
+    }
+
+    fn close_webview(&mut self) {
+        if let Some(controller) = self.controller.borrow_mut().take() {
+            let _ = unsafe { controller.Close() };
+        }
+        if !self.host.0.is_null() {
+            let _ = unsafe { DestroyWindow(self.host) };
+            self.host = HWND::default();
+        }
+        // Discard callbacks from any controller creation still in flight.
+        self.controller = Default::default();
+        let expanded = self.page.expanded.get();
+        self.page = Rc::new(CanvasPage::default());
+        self.page.expanded.set(expanded);
+        self.sent_media_state = None;
+        self.host_bounds = None;
+        self.bounds = None;
+    }
+
     fn set_host_bounds(&mut self, bounds: Option<RECT>) {
         if self.host.0.is_null() || self.host_bounds == bounds {
             return;
@@ -418,9 +466,14 @@ impl<W> Canvas<W> {
         }
     }
 
-    fn start(&mut self, ctx: &mut LifeCycleCtx) -> Result<(), String> {
+    fn start(
+        &mut self,
+        window: &WindowHandle,
+        sink: ExtEventSink,
+        target: WidgetId,
+    ) -> Result<(), String> {
         COM_APARTMENT.with(|result| result.as_ref().map(|_| ()).map_err(ToString::to_string))?;
-        let RawWindowHandle::Win32(window) = ctx.window().raw_window_handle() else {
+        let RawWindowHandle::Win32(window) = window.raw_window_handle() else {
             return Err("Canvas requires a Windows window.".into());
         };
         self.hwnd = HWND(window.hwnd);
@@ -447,8 +500,6 @@ impl<W> Canvas<W> {
         self.host = host;
         let controller = Rc::downgrade(&self.controller);
         let page = self.page.clone();
-        let sink = ctx.get_external_handle();
-        let target = ctx.widget_id();
         let open = move |result: windows::core::Result<()>,
                          environment: Option<ICoreWebView2Environment>|
               -> windows::core::Result<()> {
@@ -456,10 +507,10 @@ impl<W> Canvas<W> {
                 log::warn!("Canvas WebView environment did not start");
                 return Ok(());
             };
-            CANVAS_ENVIRONMENT.with(|cached| cached.replace(Some(environment.clone())));
             if controller.upgrade().is_none() {
                 return Ok(());
             }
+            CANVAS_ENVIRONMENT.with(|cached| cached.replace(Some(environment.clone())));
 
             let controller = controller.clone();
             let sink = sink.clone();

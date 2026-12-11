@@ -36,6 +36,7 @@ pub struct Display {
     pub album: bool,
     pub cover: bool,
     pub popularity: bool,
+    pub play_count: bool,
 }
 
 impl Display {
@@ -47,6 +48,7 @@ impl Display {
             album: false,
             cover: false,
             popularity: false,
+            play_count: false,
         }
     }
 }
@@ -168,6 +170,22 @@ pub fn playable_widget(track: &Track, display: Display) -> impl Widget<PlayRow<A
             .with_child(minor),
         1.0,
     );
+    if display.play_count {
+        play_area.add_child(
+            Label::<Arc<Track>>::dynamic(|track, _| {
+                track
+                    .play_count
+                    .and_then(|count| i64::try_from(count).ok())
+                    .map(|count| utils::format_number_with_commas(count).replace(',', " "))
+                    .unwrap_or_default()
+            })
+            .with_text_size(theme::TEXT_SIZE_SMALL)
+            .with_text_color(theme::PLACEHOLDER_COLOR)
+            .lens(PlayRow::item)
+            .align_horizontal(druid::UnitPoint::RIGHT)
+            .fix_width(105.0),
+        );
+    }
     play_area.add_child(track_duration);
 
     Flex::row()

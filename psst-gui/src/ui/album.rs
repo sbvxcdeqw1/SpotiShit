@@ -19,6 +19,7 @@ use crate::{
 use super::{artist, library, playable, theme, track, utils};
 
 pub const LOAD_DETAIL: Selector<AlbumLink> = Selector::new("app.album.load-detail");
+const LOAD_PLAY_COUNTS: Selector<AlbumLink> = Selector::new("app.album.load-play-counts");
 
 pub fn detail_widget() -> impl Widget<AppState> {
     Async::new(
@@ -37,7 +38,38 @@ pub fn detail_widget() -> impl Widget<AppState> {
         LOAD_DETAIL,
         |d| WebApi::global().get_album(&d.id),
         |_, data, d| data.album_detail.album.defer(d),
-        |_, data, r| data.album_detail.album.update(r),
+        |ctx, data, (link, result)| {
+            let load_counts = result.is_ok() && data.album_detail.album.is_deferred(&link);
+            data.album_detail.album.update((link.clone(), result));
+            if load_counts {
+                ctx.submit_command(LOAD_PLAY_COUNTS.with(link));
+            }
+        },
+    )
+}
+
+pub fn attach_play_counts_loader(widget: impl Widget<AppState> + 'static) -> impl Widget<AppState> {
+    widget.on_command_async(
+        LOAD_PLAY_COUNTS,
+        |link| {
+            WebApi::global()
+                .get_album_play_counts(&link.id)
+                .map(Arc::new)
+        },
+        |_, _, _| {},
+        |_, data, (link, result)| {
+            let Ok(counts) = result else { return };
+            if counts.is_empty() || !data.album_detail.album.contains(&link) {
+                return;
+            }
+            if let Some(album) = data.album_detail.album.resolved_mut() {
+                for track in Arc::make_mut(&mut album.data).tracks.iter_mut() {
+                    if let Some(count) = counts.get(&track.id) {
+                        Arc::make_mut(track).play_count = Some(*count);
+                    }
+                }
+            }
+        },
     )
 }
 
@@ -83,6 +115,7 @@ fn loaded_detail_widget() -> impl Widget<WithCtx<Cached<Arc<Album>>>> {
             number: true,
             title: true,
             artist: true,
+            play_count: true,
             ..track::Display::empty()
         },
     });

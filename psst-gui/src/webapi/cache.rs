@@ -15,24 +15,56 @@ use psst_core::cache::mkdir_if_not_exists;
 
 pub struct WebApiCache {
     base: Option<PathBuf>,
-    images: Mutex<LruCache<Arc<str>, ImageBuf>>,
+    images: Mutex<ImageCache>,
+}
+
+struct ImageCache {
+    entries: LruCache<Arc<str>, ImageBuf>,
+    bytes: usize,
+}
+
+impl ImageCache {
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_ENTRIES: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+
+    fn new() -> Self {
+        Self {
+            entries: LruCache::new(Self::MAX_ENTRIES),
+            bytes: 0,
+        }
+    }
+
+    fn insert(&mut self, uri: Arc<str>, image: ImageBuf) {
+        let size = image.raw_pixels().len();
+        if size > Self::MAX_BYTES {
+            return;
+        }
+        if let Some(previous) = self.entries.pop(&uri) {
+            self.bytes -= previous.raw_pixels().len();
+        }
+        while self.bytes > Self::MAX_BYTES - size || self.entries.len() == Self::MAX_ENTRIES.get() {
+            let (_, oldest) = self.entries.pop_lru().expect("nonempty image cache");
+            self.bytes -= oldest.raw_pixels().len();
+        }
+        self.entries.put(uri, image);
+        self.bytes += size;
+    }
 }
 
 impl WebApiCache {
     pub fn new(base: Option<PathBuf>) -> Self {
-        const IMAGE_CACHE_SIZE: usize = 256;
         Self {
             base,
-            images: Mutex::new(LruCache::new(NonZeroUsize::new(IMAGE_CACHE_SIZE).unwrap())),
+            images: Mutex::new(ImageCache::new()),
         }
     }
 
     pub fn get_image(&self, uri: &Arc<str>) -> Option<ImageBuf> {
-        self.images.lock().get(uri).cloned()
+        self.images.lock().entries.get(uri).cloned()
     }
 
     pub fn set_image(&self, uri: Arc<str>, image: ImageBuf) {
-        self.images.lock().put(uri, image);
+        self.images.lock().insert(uri, image);
     }
 
     pub fn get_image_from_disk(&self, uri: &Arc<str>) -> Option<ImageBuf> {

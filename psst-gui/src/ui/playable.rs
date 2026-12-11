@@ -57,7 +57,13 @@ fn playable_widget(display: Display) -> impl Widget<PlayRow<Playable>> {
             // TODO: Do the lenses some other way.
             Playable::Track(track) => track::playable_widget(&track, display.track)
                 .lens(Map::new(
-                    move |pb: &PlayRow<Playable>| pb.with(track.clone()),
+                    move |pb: &PlayRow<Playable>| {
+                        let item = match &pb.item {
+                            Playable::Track(item) => item,
+                            _ => &track,
+                        };
+                        pb.with(item.clone())
+                    },
                     |_, _| {
                         // Ignore mutation.
                     },

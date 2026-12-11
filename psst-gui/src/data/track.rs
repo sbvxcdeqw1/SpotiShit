@@ -26,6 +26,7 @@ pub struct Track {
     pub is_playable: Option<bool>,
     #[serde(default)]
     pub popularity: Option<u32>,
+    pub play_count: Option<u64>,
     #[serde(skip)]
     pub track_pos: usize,
     #[serde(skip_serializing)]

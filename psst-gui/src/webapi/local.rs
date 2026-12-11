@@ -171,6 +171,7 @@ impl LocalTrackManager {
                     // TODO: Change this to true once playback is supported.
                     is_playable: Some(false),
                     popularity: local_track.popularity,
+                    play_count: None,
                     track_pos: 0,
                     lyrics: None,
                 }));

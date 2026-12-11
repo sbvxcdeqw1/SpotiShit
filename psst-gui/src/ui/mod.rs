@@ -281,7 +281,8 @@ fn root_widget() -> impl Widget<AppState> {
         .controller(titlebar::RememberWindow::default())
         .controller(taskbar::TaskbarControls::default());
 
-    artist::attach_tracks_loader(search::attach(ThemeScope::new(shell)))
+    let shell = album::attach_play_counts_loader(ThemeScope::new(shell));
+    artist::attach_tracks_loader(search::attach(shell))
         .controller(SessionController)
         .controller(NavController)
         .controller(SortController)

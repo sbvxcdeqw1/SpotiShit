@@ -255,6 +255,7 @@ impl Snapshot {
             local_path: None,
             is_playable: Some(true),
             popularity: None,
+            play_count: None,
             track_pos: 0,
             lyrics: None,
         })

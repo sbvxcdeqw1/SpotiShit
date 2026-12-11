@@ -1,9 +1,12 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Display,
     io::{self, Read},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
     thread,
     time::Duration,
 };
@@ -1085,39 +1088,57 @@ impl WebApi {
     // pathfinder discography operation on `api-partner.spotify.com`, paginated
     // independently.
     pub fn get_artist_albums(&self, id: &str) -> Result<ArtistAlbums, Error> {
-        Ok(ArtistAlbums {
-            albums: self.artist_releases(
-                id,
-                "queryArtistDiscographyAlbums",
-                DISCOGRAPHY_HASH,
-                true,
-                AlbumType::Album,
-                |union| union.discography.albums.as_ref(),
-            )?,
-            singles: self.artist_releases(
-                id,
-                "queryArtistDiscographySingles",
-                DISCOGRAPHY_HASH,
-                true,
-                AlbumType::Single,
-                |union| union.discography.singles.as_ref(),
-            )?,
-            compilations: self.artist_releases(
-                id,
-                "queryArtistDiscographyCompilations",
-                DISCOGRAPHY_HASH,
-                true,
-                AlbumType::Compilation,
-                |union| union.discography.compilations.as_ref(),
-            )?,
-            appears_on: self.artist_releases(
-                id,
-                "queryArtistAppearsOn",
-                APPEARS_ON_HASH,
-                false,
-                AlbumType::Album,
-                |union| union.related_content.appears_on.as_ref(),
-            )?,
+        thread::scope(|scope| {
+            let albums = scope.spawn(|| {
+                self.artist_releases(
+                    id,
+                    "queryArtistDiscographyAlbums",
+                    DISCOGRAPHY_HASH,
+                    true,
+                    AlbumType::Album,
+                    |union| union.discography.albums.as_ref(),
+                )
+            });
+            let singles = scope.spawn(|| {
+                self.artist_releases(
+                    id,
+                    "queryArtistDiscographySingles",
+                    DISCOGRAPHY_HASH,
+                    true,
+                    AlbumType::Single,
+                    |union| union.discography.singles.as_ref(),
+                )
+            });
+            let compilations = scope.spawn(|| {
+                self.artist_releases(
+                    id,
+                    "queryArtistDiscographyCompilations",
+                    DISCOGRAPHY_HASH,
+                    true,
+                    AlbumType::Compilation,
+                    |union| union.discography.compilations.as_ref(),
+                )
+            });
+            let appears_on = scope.spawn(|| {
+                self.artist_releases(
+                    id,
+                    "queryArtistAppearsOn",
+                    APPEARS_ON_HASH,
+                    false,
+                    AlbumType::Album,
+                    |union| union.related_content.appears_on.as_ref(),
+                )
+            });
+            Ok(ArtistAlbums {
+                albums: albums.join().expect("artist albums loader panicked")?,
+                singles: singles.join().expect("artist singles loader panicked")?,
+                compilations: compilations
+                    .join()
+                    .expect("artist compilations loader panicked")?,
+                appears_on: appears_on
+                    .join()
+                    .expect("artist appearances loader panicked")?,
+            })
         })
     }
 
@@ -1125,6 +1146,8 @@ impl WebApi {
         &self,
         artist: ArtistLink,
         albums: Option<ArtistAlbums>,
+        cancelled: &AtomicBool,
+        mut publish: impl FnMut(ArtistTracks),
     ) -> Result<ArtistTracks, Error> {
         let albums = match albums {
             Some(albums) => albums,
@@ -1140,51 +1163,80 @@ impl WebApi {
             .filter(|album| seen_releases.insert(album.id.clone()))
             .collect();
 
-        let results = thread::scope(|scope| {
-            let workers: Vec<_> = releases
-                .chunks(releases.len().div_ceil(4).max(1))
-                .map(|chunk| {
-                    scope.spawn(|| {
-                        chunk
-                            .iter()
-                            .map(|album| self.artist_release_tracks(album, &artist.id))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .flat_map(|worker| worker.join().expect("artist release loader panicked"))
-                .collect::<Vec<_>>()
-        });
-
         let mut seen_tracks = HashSet::new();
-        let mut tracks = Vector::new();
         let mut first_error = None;
-        let mut failed_releases = 0;
-        for result in results {
-            match result {
-                Ok(release_tracks) => tracks.extend(
-                    release_tracks
-                        .into_iter()
-                        .filter(|track| seen_tracks.insert(track.id)),
-                ),
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    failed_releases += 1;
+        let next_release = AtomicUsize::new(0);
+        let artist_id = artist.id.clone();
+        let mut catalogue = ArtistTracks {
+            artist,
+            tracks: Vector::new(),
+            failed_releases: 0,
+            loading: true,
+        };
+        let artist_id = artist_id.as_ref();
+        let mut tracks = Vector::new();
+        thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            for _ in 0..releases.len().min(4) {
+                let send = send.clone();
+                let releases = &releases;
+                let next_release = &next_release;
+                scope.spawn(move || {
+                    while !cancelled.load(Ordering::Relaxed) {
+                        let index = next_release.fetch_add(1, Ordering::Relaxed);
+                        let Some(album) = releases.get(index) else {
+                            break;
+                        };
+                        let result = self.artist_release_tracks(album, artist_id);
+                        if send.send((index, result)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(send);
+
+            let mut pending = BTreeMap::new();
+            let mut next = 0;
+            let mut last_published = 0;
+            for (index, result) in receive {
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                pending.insert(index, result);
+                while let Some(result) = pending.remove(&next) {
+                    match result {
+                        Ok(release_tracks) => tracks.extend(
+                            release_tracks
+                                .into_iter()
+                                .filter(|track| seen_tracks.insert(track.id)),
+                        ),
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                            catalogue.failed_releases += 1;
+                        }
+                    }
+                    next += 1;
+                }
+                if !tracks.is_empty()
+                    && (last_published == 0 || tracks.len() >= last_published + 32)
+                    && next < releases.len()
+                {
+                    last_published = tracks.len();
+                    let mut partial = catalogue.clone();
+                    partial.tracks = tracks.clone();
+                    publish(partial);
                 }
             }
-        }
+        });
         if tracks.is_empty() {
             if let Some(error) = first_error {
                 return Err(error);
             }
         }
-        Ok(ArtistTracks {
-            artist,
-            tracks,
-            failed_releases,
-        })
+        catalogue.tracks = tracks;
+        catalogue.loading = false;
+        Ok(catalogue)
     }
 
     fn artist_release_tracks(
@@ -1471,6 +1523,77 @@ impl WebApi {
             .query("market", "from_token");
         let result = self.load_cached(request, "album", id)?;
         Ok(result)
+    }
+
+    pub fn get_album_play_counts(&self, id: &str) -> Result<HashMap<TrackId, u64>, Error> {
+        #[derive(Deserialize)]
+        struct Response {
+            data: AlbumData,
+        }
+        #[derive(Deserialize)]
+        struct AlbumData {
+            #[serde(alias = "albumUnion")]
+            album: AlbumTracks,
+        }
+        #[derive(Deserialize)]
+        struct AlbumTracks {
+            #[serde(alias = "tracksV2")]
+            tracks: Tracks,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Tracks {
+            items: Vec<TrackItem>,
+            total_count: usize,
+        }
+        #[derive(Deserialize)]
+        struct TrackItem {
+            track: Option<CountedTrack>,
+        }
+        #[derive(Deserialize)]
+        struct CountedTrack {
+            uri: String,
+            #[serde(alias = "playCount")]
+            playcount: Option<serde_json::Value>,
+        }
+
+        let mut counts = HashMap::new();
+        let mut offset = 0;
+        let extensions = json!({ "persistedQuery": {
+            "version": 1,
+            "sha256Hash": "3ea563e1d68f486d8df30f69de9dcedae74c77e684b889ba7408c589d30f7f2e",
+        } })
+        .to_string();
+        loop {
+            let variables = json!({
+                "uri": format!("spotify:album:{id}"), "offset": offset, "limit": 50,
+            })
+            .to_string();
+            let request = RequestBuilder::new("pathfinder/v1/query", Method::Get, None)
+                .set_base_uri("api-partner.spotify.com")
+                .header("User-Agent", Self::user_agent())
+                .partner_auth()
+                .query("operationName", "queryAlbumTracks")
+                .query("variables", urlencoding::encode(&variables))
+                .query("extensions", urlencoding::encode(&extensions));
+            let Response { data } = self.load(&request)?;
+            let page = data.album.tracks;
+            if page.items.is_empty() {
+                return Ok(counts);
+            }
+            offset += page.items.len();
+            for track in page.items.into_iter().filter_map(|item| item.track) {
+                if let (Ok(id), Some(count)) = (
+                    TrackId::try_from(uri_id(&track.uri).to_string()),
+                    track.playcount.as_ref().and_then(parse_play_count),
+                ) {
+                    counts.insert(id, count);
+                }
+            }
+            if offset >= page.total_count {
+                return Ok(counts);
+            }
+        }
     }
 }
 
@@ -1915,6 +2038,8 @@ struct PartnerTrack {
     track_number: usize,
     playability: Option<PartnerPlayability>,
     content_rating: Option<PartnerContentRating>,
+    #[serde(alias = "playcount")]
+    play_count: Option<serde_json::Value>,
 }
 
 fn artist_top_tracks<'de, D>(deserializer: D) -> Result<Vector<Arc<Track>>, D::Error>
@@ -2014,6 +2139,10 @@ impl PartnerPlaylist {
     }
 }
 
+fn parse_play_count(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
 impl PartnerTrack {
     fn to_track(&self, track_pos: usize) -> Option<Track> {
         Some(Track {
@@ -2040,6 +2169,7 @@ impl PartnerTrack {
             local_path: None,
             is_playable: self.playability.as_ref().map(|p| p.playable),
             popularity: None,
+            play_count: self.play_count.as_ref().and_then(parse_play_count),
             track_pos,
             lyrics: None,
         })

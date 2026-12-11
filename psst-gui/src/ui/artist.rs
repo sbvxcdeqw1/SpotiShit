@@ -1,10 +1,19 @@
-use std::sync::Arc;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+};
 
 use druid::{
     im::Vector,
     kurbo::Circle,
-    widget::{Button, CrossAxisAlignment, Either, Flex, Label, LineBreaking, List, Scroll},
-    Lens, LensExt, LocalizedString, Menu, MenuItem, Selector, Size, UnitPoint, Widget, WidgetExt,
+    widget::{
+        Button, Controller, CrossAxisAlignment, Either, Flex, Label, LineBreaking, List, Scroll,
+    },
+    Env, Event, EventCtx, Lens, LensExt, LocalizedString, Menu, MenuItem, Selector, Size, Target,
+    UnitPoint, Widget, WidgetExt,
 };
 
 use crate::{
@@ -13,6 +22,7 @@ use crate::{
         Album, AppState, Artist, ArtistAlbums, ArtistDetail, ArtistInfo, ArtistLink,
         ArtistOverview, ArtistTracks, Cached, Ctx, Nav, Track, WithCtx,
     },
+    error::Error,
     webapi::WebApi,
     widget::{Async, Empty, MyWidgetExt, RemoteImage},
 };
@@ -57,34 +67,118 @@ pub fn detail_widget() -> impl Widget<AppState> {
 }
 
 pub fn all_tracks_widget() -> impl Widget<AppState> {
-    Async::new(
-        utils::spinner_widget,
-        loaded_all_tracks,
-        utils::error_widget,
-    )
-    .lens(
-        Ctx::make(
-            AppState::common_ctx,
-            AppState::artist_detail.then(ArtistDetail::tracks),
-        )
-        .then(Ctx::in_promise()),
+    Either::new(
+        |data: &AppState, _| {
+            matches!(&data.nav, Nav::ArtistTracks(artist)
+                if data.artist_detail.tracks.is_deferred(artist)
+                    && data.artist_detail.overview.contains(artist))
+                && data
+                    .artist_detail
+                    .overview
+                    .resolved()
+                    .is_some_and(|overview| !overview.data.top_tracks.is_empty())
+        },
+        Flex::column()
+            .with_child(theme::section_title("Популярные треки").align_left())
+            .with_child(overview_section(popular_tracks_widget))
+            .with_child(loading_tracks_label()),
+        Async::new(loading_tracks_label, loaded_all_tracks, utils::error_widget).lens(
+            Ctx::make(
+                AppState::common_ctx,
+                AppState::artist_detail.then(ArtistDetail::tracks),
+            )
+            .then(Ctx::in_promise()),
+        ),
     )
 }
 
 pub fn attach_tracks_loader(widget: impl Widget<AppState> + 'static) -> impl Widget<AppState> {
-    widget.on_command_async(
-        LOAD_ALL_TRACKS,
-        |(artist, albums)| WebApi::global().get_artist_tracks(artist, albums),
-        |_, data, (artist, _)| data.artist_detail.tracks.defer(artist),
-        |_, data, ((artist, _), result)| data.artist_detail.tracks.update((artist, result)),
-    )
+    widget.controller(ArtistTracksLoader::default())
+}
+
+type ArtistTracksResponse = (Arc<AtomicBool>, ArtistLink, Result<ArtistTracks, Error>);
+const ARTIST_TRACKS_RESPONSE: Selector<ArtistTracksResponse> =
+    Selector::new("app.artist.tracks-response");
+
+#[derive(Default)]
+struct ArtistTracksLoader {
+    request: Option<Arc<AtomicBool>>,
+}
+
+impl<W: Widget<AppState>> Controller<AppState, W> for ArtistTracksLoader {
+    fn event(
+        &mut self,
+        child: &mut W,
+        ctx: &mut EventCtx,
+        event: &Event,
+        data: &mut AppState,
+        env: &Env,
+    ) {
+        if let Event::Command(command) = event {
+            if let Some((artist, albums)) = command.get(LOAD_ALL_TRACKS) {
+                let request = Arc::new(AtomicBool::new(false));
+                if let Some(previous) = self.request.replace(request.clone()) {
+                    previous.store(true, Ordering::Relaxed);
+                }
+                data.artist_detail.tracks.defer(artist.clone());
+                let sink = ctx.get_external_handle();
+                let target = Target::Widget(ctx.widget_id());
+                let (artist, albums) = (artist.clone(), albums.clone());
+                thread::spawn(move || {
+                    let send = |result| {
+                        let _ = sink.submit_command(
+                            ARTIST_TRACKS_RESPONSE,
+                            (request.clone(), artist.clone(), result),
+                            target,
+                        );
+                    };
+                    let result = WebApi::global().get_artist_tracks(
+                        artist.clone(),
+                        albums,
+                        &request,
+                        |partial| send(Ok(partial)),
+                    );
+                    if !request.load(Ordering::Relaxed) {
+                        send(result);
+                    }
+                });
+                ctx.set_handled();
+                return;
+            }
+            if let Some((request, artist, result)) = command.get(ARTIST_TRACKS_RESPONSE) {
+                if self
+                    .request
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, request))
+                {
+                    if !matches!(result, Ok(tracks) if tracks.loading) {
+                        self.request = None;
+                    }
+                    data.artist_detail
+                        .tracks
+                        .resolve_or_reject(artist.clone(), result.clone());
+                }
+                ctx.set_handled();
+                return;
+            }
+        }
+        child.event(ctx, event, data, env);
+    }
+}
+
+fn loading_tracks_label<T: druid::Data>() -> impl Widget<T> {
+    Label::new("Загружаем треки…")
+        .with_text_color(theme::PLACEHOLDER_COLOR)
+        .padding(12.0)
 }
 
 fn loaded_all_tracks() -> impl Widget<WithCtx<ArtistTracks>> {
     Flex::column()
         .cross_axis_alignment(CrossAxisAlignment::Start)
         .with_child(Either::new(
-            |tracks: &WithCtx<ArtistTracks>, _| tracks.data.failed_releases > 0,
+            |tracks: &WithCtx<ArtistTracks>, _| {
+                !tracks.data.loading && tracks.data.failed_releases > 0
+            },
             Flex::row()
                 .with_flex_child(
                     Label::dynamic(|tracks: &WithCtx<ArtistTracks>, _| {
@@ -118,6 +212,11 @@ fn loaded_all_tracks() -> impl Widget<WithCtx<ArtistTracks>> {
                     ..track::Display::empty()
                 },
             }),
+        ))
+        .with_child(Either::new(
+            |tracks: &WithCtx<ArtistTracks>, _| tracks.data.loading,
+            loading_tracks_label(),
+            Empty,
         ))
 }
 
@@ -333,6 +432,7 @@ fn popular_tracks_widget() -> impl Widget<WithCtx<Cached<ArtistOverview>>> {
                 title: true,
                 artist: true,
                 cover: true,
+                play_count: true,
                 ..track::Display::empty()
             },
         }),

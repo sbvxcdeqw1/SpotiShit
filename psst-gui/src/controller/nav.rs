@@ -68,7 +68,8 @@ impl NavController {
                 }
             }
             Nav::ArtistDetail(link) => {
-                if !data.artist_detail.artist.contains(link) {
+                let detail = &data.artist_detail;
+                if !detail.overview.contains(link) || !detail.albums.contains(link) {
                     ctx.submit_command(artist::LOAD_DETAIL.with(link.to_owned()));
                 }
             }
