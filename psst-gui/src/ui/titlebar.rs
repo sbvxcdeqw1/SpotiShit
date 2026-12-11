@@ -1,10 +1,9 @@
 use druid::{
-    commands,
-    kurbo::{Affine, BezPath, Circle, Line, Point, Rect},
-    piet::LinearGradient,
-    widget::{Controller, Flex, Painter},
-    Color, Env, Event, EventCtx, KbKey, LifeCycle, LifeCycleCtx, MouseButton, RenderContext,
-    UnitPoint, UpdateCtx, Widget, WidgetExt,
+    commands, image,
+    kurbo::{Line, Point, Rect},
+    widget::{Controller, FillStrat, Flex, Image, Painter},
+    Color, Env, Event, EventCtx, ImageBuf, KbKey, LifeCycle, LifeCycleCtx, MouseButton,
+    RenderContext, UpdateCtx, Widget, WidgetExt,
 };
 use druid_shell::WindowState;
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
@@ -27,33 +26,12 @@ use crate::{
 use super::theme;
 
 pub fn widget() -> impl Widget<AppState> {
-    let mark = Painter::new(|ctx, _: &AppState, _| {
-        let scale = ctx.size().width / 32.0;
-        ctx.with_save(|ctx| {
-            ctx.transform(Affine::scale(scale));
-            let gradient = LinearGradient::new(
-                UnitPoint::TOP_LEFT,
-                UnitPoint::BOTTOM_RIGHT,
-                (Color::rgb8(184, 141, 247), Color::rgb8(119, 64, 215)),
-            );
-            ctx.fill(Circle::new((16.0, 16.0), 15.0), &gradient);
-            let ink = Color::rgb8(248, 241, 255);
-            let mut play = BezPath::new();
-            play.move_to((13.5, 9.0));
-            play.line_to((24.0, 15.1));
-            play.quad_to((25.4, 16.0), (24.0, 16.9));
-            play.line_to((13.5, 23.0));
-            play.quad_to((12.0, 23.8), (12.0, 22.0));
-            play.line_to((12.0, 10.0));
-            play.quad_to((12.0, 8.2), (13.5, 9.0));
-            play.close_path();
-            ctx.fill(play, &ink);
-            ctx.fill(Rect::new(8.0, 12.0, 10.0, 20.0).to_rounded_rect(1.0), &ink);
-            ctx.fill(Rect::new(4.5, 14.0, 6.3, 18.0).to_rounded_rect(0.9), &ink);
-        });
-    })
-    .fix_size(30.0, 30.0)
-    .padding((16.0, 0.0, 18.0, 0.0));
+    let mark = image::load_from_memory(include_bytes!("../../assets/windows-brand.png"))
+        .expect("Could not decode the bundled SpotiShit icon");
+    let mark = Image::new(ImageBuf::from_dynamic_image(mark))
+        .fill_mode(FillStrat::Contain)
+        .fix_size(30.0, 30.0)
+        .padding((16.0, 0.0, 18.0, 0.0));
 
     Flex::row()
         .must_fill_main_axis(true)

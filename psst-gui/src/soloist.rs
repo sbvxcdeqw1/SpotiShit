@@ -34,6 +34,7 @@ pub const ERROR: Selector<String> = Selector::new("soloist.error");
 pub const DJ_MIX_FINISHED: Selector = Selector::new("soloist.dj-mix-finished");
 const POLL: Duration = Duration::from_secs(1);
 const SWITCH_POLL: Duration = Duration::from_millis(50);
+const DJ_SKIP_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(12);
 const NO_VOLUME_UPDATE: u8 = u8::MAX;
 const DJ_CONTEXT: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
@@ -873,6 +874,7 @@ fn advance_dj_mix(installation: &Installation, port: u16) -> Result<Snapshot, Er
         skip_to_dj_boundary(
             &mut connection,
             installation,
+            port,
             state,
             remaining,
             &original,
@@ -900,6 +902,7 @@ fn advance_dj_mix(installation: &Installation, port: u16) -> Result<Snapshot, Er
 fn skip_to_dj_boundary(
     connection: &mut DjConnection,
     installation: &Installation,
+    port: u16,
     mut state: Snapshot,
     remaining: usize,
     original: &HashSet<String>,
@@ -908,17 +911,44 @@ fn skip_to_dj_boundary(
     let new_track = |uri: &str| uri.starts_with("spotify:track:") && !original.contains(uri);
     for _ in 0..remaining + 2 {
         let previous = state.item_uri().map(str::to_owned);
-        let step_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+        let step_deadline = deadline.min(Instant::now() + DJ_SKIP_CONFIRMATION_TIMEOUT);
         if Instant::now() >= step_deadline {
             break;
         }
-        connection.skip(installation, step_deadline)?;
+        // The skip can take effect even if its acknowledgement never arrives.
+        // Only a changed playback item authorizes sending another skip.
+        let ack_deadline = step_deadline.min(Instant::now() + Duration::from_millis(850));
+        let mut reconnect = connection.skip(installation, ack_deadline).is_err();
         loop {
-            state = connection.snapshot(installation, step_deadline)?;
-            if !state.is_active || state.context_uri() != Some(DJ_CONTEXT) {
+            if Instant::now() >= step_deadline {
+                return Err(Error::WebApiError(
+                    "Spotify не подтвердил переход. Дальнейшие пропуски остановлены.".into(),
+                ));
+            }
+            if reconnect {
+                if let Ok(fresh) = DjConnection::connect(port) {
+                    *connection = fresh;
+                }
+            }
+            state = match connection.snapshot(installation, step_deadline) {
+                Ok(state) => {
+                    reconnect = false;
+                    state
+                }
+                Err(_) => {
+                    reconnect = true;
+                    thread::sleep(SWITCH_POLL);
+                    continue;
+                }
+            };
+            if !state.is_active || state.context_uri().is_some_and(|uri| uri != DJ_CONTEXT) {
                 return Err(Error::WebApiError(
                     "Spotify DJ переключился на другое устройство.".into(),
                 ));
+            }
+            if state.context_uri().is_none() {
+                thread::sleep(SWITCH_POLL);
+                continue;
             }
             if let Some(uri) = state
                 .item_uri()
@@ -928,7 +958,11 @@ fn skip_to_dj_boundary(
                     return Ok(state);
                 }
                 if uri.starts_with("spotify:media:") {
-                    let queue = connection.queue(installation, step_deadline)?;
+                    let Ok(queue) = connection.queue(installation, step_deadline) else {
+                        reconnect = true;
+                        thread::sleep(SWITCH_POLL);
+                        continue;
+                    };
                     if queue
                         .upcoming
                         .iter()
@@ -944,11 +978,6 @@ fn skip_to_dj_boundary(
                 } else if state.status != "buffering" || state.can_skip_next() {
                     break;
                 }
-            }
-            if Instant::now() >= step_deadline {
-                return Err(Error::WebApiError(
-                    "Spotify DJ задержал переход к следующему треку.".into(),
-                ));
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -1129,12 +1158,24 @@ fn run(
                 let result = port
                     .ok_or_else(|| Error::WebApiError("Сначала запустите Spotify DJ.".into()))
                     .and_then(|current_port| advance_dj_mix(&installation, current_port));
+                let result = match result {
+                    Ok(state) => {
+                        last_snapshot = Some(Instant::now());
+                        let _ = sink.submit_command(STATE, Some(state), target);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        if let Some(state) = port.and_then(|port| installation.snapshot(port).ok()) {
+                            last_snapshot = Some(Instant::now());
+                            let _ = sink.submit_command(STATE, Some(state), target);
+                        }
+                        Err(error)
+                    }
+                };
                 changing_mix.store(false, Ordering::Relaxed);
                 let _ = sink.submit_command(DJ_MIX_FINISHED, (), target);
                 next_poll = Instant::now();
-                result.map(|state| {
-                    let _ = sink.submit_command(STATE, Some(state), target);
-                })
+                result
             }
             Ok(Request::Control(args)) => {
                 if args

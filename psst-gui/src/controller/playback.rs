@@ -58,6 +58,7 @@ pub struct PlaybackController {
     pending_soloist_volume: Option<(u8, Instant)>,
     received_soloist_volume: Option<f64>,
     progress_timer: Option<TimerToken>,
+    dj_mix_settle_timer: Option<TimerToken>,
     ordered_position: Option<usize>,
 }
 fn init_scrobbler_instance(data: &AppState) -> Option<Scrobbler> {
@@ -107,6 +108,7 @@ impl PlaybackController {
             pending_soloist_volume: None,
             received_soloist_volume: None,
             progress_timer: None,
+            dj_mix_settle_timer: None,
             ordered_position: None,
         }
     }
@@ -985,13 +987,17 @@ where
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(cmd::CHANGE_SPOTIFY_DJ_MIX) => {
+                if data.changing_dj_mix || data.starting_dj {
+                    ctx.set_handled();
+                    return;
+                }
                 if data.spotify_dj_active
-                    && !data.starting_dj
                     && self
                         .soloist
                         .as_ref()
                         .is_some_and(soloist::Client::next_dj_mix)
                 {
+                    self.dj_mix_settle_timer = None;
                     data.changing_dj_mix = true;
                 } else {
                     data.error_alert("Сначала запустите Spotify DJ.");
@@ -999,6 +1005,13 @@ where
                 ctx.set_handled();
             }
             Event::Command(cmd) if cmd.is(soloist::DJ_MIX_FINISHED) => {
+                if data.changing_dj_mix {
+                    self.dj_mix_settle_timer = Some(ctx.request_timer(Duration::from_millis(650)));
+                }
+                ctx.set_handled();
+            }
+            Event::Timer(token) if Some(*token) == self.dj_mix_settle_timer => {
+                self.dj_mix_settle_timer = None;
                 data.changing_dj_mix = false;
                 ctx.set_handled();
             }
