@@ -30,7 +30,12 @@ pub fn canvas_request(track_uri: &str) -> Result<Vec<u8>, Error> {
     Ok(request)
 }
 
-pub fn canvas_video_url(response: &[u8], track_uri: &str) -> Result<Option<String>, Error> {
+pub struct CanvasVideo {
+    pub url: String,
+    pub file_id: String,
+}
+
+pub fn canvas_video(response: &[u8], track_uri: &str) -> Result<Option<CanvasVideo>, Error> {
     // The response contains repeated Canvas messages in field one.
     let envelope = Empty::parse_from_bytes(response)?;
     for (field, value) in envelope.special_fields.unknown_fields().iter() {
@@ -47,7 +52,10 @@ pub fn canvas_video_url(response: &[u8], track_uri: &str) -> Result<Option<Strin
             )
             && !canvas.url.is_empty()
         {
-            return Ok(Some(canvas.url));
+            return Ok(Some(CanvasVideo {
+                url: canvas.url,
+                file_id: canvas.file_id,
+            }));
         }
     }
     Ok(None)

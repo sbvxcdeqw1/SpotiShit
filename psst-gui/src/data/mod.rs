@@ -31,6 +31,19 @@ use druid::{
     Data, Lens,
 };
 use psst_core::{item_id::ItemId, session::SessionService};
+use serde::Serialize;
+
+#[derive(Clone, Debug, Data, PartialEq, Eq, Serialize)]
+pub struct CanvasSource {
+    pub url: Arc<str>,
+    pub stream: Option<Arc<CanvasStream>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CanvasStream {
+    pub mime: String,
+    pub segments: Vec<String>,
+}
 
 pub use crate::data::{
     album::{Album, AlbumDetail, AlbumLink, AlbumType, DatePrecision},
@@ -93,7 +106,7 @@ pub struct AppState {
     pub update_release: Option<crate::updates::UpdateRelease>,
     #[cfg(windows)]
     pub downloading_update: bool,
-    pub canvas: Promise<Option<Arc<str>>, TrackId>,
+    pub canvas: Promise<Option<CanvasSource>, TrackId>,
     pub canvas_expanded: bool,
     #[cfg(windows)]
     pub window_viewport: druid::Size,

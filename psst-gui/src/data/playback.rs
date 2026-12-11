@@ -138,9 +138,22 @@ impl NowPlaying {
 
     pub fn cover_image_urls(&self, size: f64) -> Vec<Arc<str>> {
         match &self.item {
-            Playable::Track(_) => self.track_album().map_or_else(Vec::new, |album| {
-                super::Image::cover_urls(&album.images, size)
-            }),
+            Playable::Track(_) => {
+                let Some(album) = self.track_album() else {
+                    return Vec::new();
+                };
+                let mut urls = super::Image::cover_urls(&album.images, size);
+                if let PlaybackOrigin::Album(origin) = &self.origin {
+                    if origin.id == album.id {
+                        for url in super::Image::cover_urls(&origin.images, size) {
+                            if !urls.contains(&url) {
+                                urls.push(url);
+                            }
+                        }
+                    }
+                }
+                urls
+            }
             Playable::Episode(episode) => super::Image::cover_urls(&episode.images, size),
         }
     }

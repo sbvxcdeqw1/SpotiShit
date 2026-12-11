@@ -22,10 +22,10 @@ use druid::KbKey;
 use druid::{
     im::Vector,
     widget::{
-        Button, CrossAxisAlignment, Either, Flex, Label, LineBreaking, List, Scroll, Slider, Split,
+        CrossAxisAlignment, Either, Flex, Label, LineBreaking, List, Scroll, Slider,
         ViewSwitcher,
     },
-    Color, Env, Insets, Key, LensExt, Menu, MenuItem, Selector, Widget, WidgetExt, WindowDesc,
+    Color, Env, Key, LensExt, Menu, MenuItem, Selector, Widget, WidgetExt, WindowDesc,
 };
 use druid_shell::Cursor;
 use std::sync::Arc;
@@ -40,13 +40,14 @@ pub mod home;
 pub mod library;
 pub mod lyrics;
 pub mod menu;
+mod navigation;
 pub mod playable;
 pub mod playback;
 pub mod playlist;
 pub mod preferences;
+pub mod radio;
 #[cfg(windows)]
 mod resources;
-pub mod radio;
 pub mod search;
 pub mod show;
 #[cfg(windows)]
@@ -214,46 +215,14 @@ fn root_widget() -> impl Widget<AppState> {
     #[cfg(not(windows))]
     let toolbar_search = Empty;
 
-    let playlists = Scroll::new(playlist::list_widget())
-        .vertical()
-        .expand_height();
-
-    let playlists = Flex::column()
-        .must_fill_main_axis(true)
-        .with_child(sidebar_menu_widget())
-        .with_default_spacer()
-        .with_flex_child(playlists, 1.0)
-        .padding(if cfg!(target_os = "macos") {
-            // Accommodate the window controls on Mac.
-            Insets::new(0.0, 24.0, 0.0, 0.0)
-        } else {
-            Insets::ZERO
-        });
-
-    let controls = Flex::column()
-        .with_default_spacer()
-        .with_child(user::user_widget())
-        .center()
-        .fix_height(56.0)
-        .background(Border::Top.with_color(theme::GREY_500));
-
-    let sidebar = Flex::column()
-        .with_flex_child(playlists, 1.0)
-        .with_child(controls)
-        .background(theme::BACKGROUND_DARK);
-
     let topbar = Flex::row()
         .must_fill_main_axis(true)
         .with_child(topbar_back_button_widget())
         .with_flex_child(topbar_title_widget(), 1.0)
         .with_child(toolbar_search)
         .with_child(update_button)
-        .with_child(
-            Button::new("Текст песни")
-                .on_click(|ctx, _, _| ctx.submit_command(cmd::TOGGLE_LYRICS))
-                .padding_horizontal(theme::grid(0.5)),
-        )
         .with_child(topbar_sort_widget())
+        .with_child(navigation::panel_button().padding_horizontal(theme::grid(0.5)))
         .padding((8.0, 4.0))
         .background(Border::Bottom.with_color(theme::GREY_500));
 
@@ -263,18 +232,22 @@ fn root_widget() -> impl Widget<AppState> {
         .with_flex_child(audio_content_widget(), 1.0)
         .background(theme::BACKGROUND_LIGHT);
 
-    let split = Split::columns(sidebar, main)
-        .split_point(0.17)
-        .bar_size(1.0)
-        .min_size(174.0, 300.0)
-        .min_bar_area(1.0)
-        .solid_bar(true);
+    let columns = Flex::row()
+        .must_fill_main_axis(true)
+        .with_child(navigation::sidebar().expand_height())
+        .with_child(
+            Empty
+                .fix_width(1.0)
+                .expand_height()
+                .background(theme::GREY_500),
+        )
+        .with_flex_child(main.expand_height(), 1.0);
 
     let shell = Flex::column();
     #[cfg(windows)]
     let shell = shell.with_child(titlebar::widget());
     let shell = shell
-        .with_flex_child(split, 1.0)
+        .with_flex_child(columns, 1.0)
         .with_child(playback::panel_widget());
     #[cfg(windows)]
     let shell = shell
@@ -453,9 +426,11 @@ fn route_widget() -> impl Widget<AppState> {
             Route::ArtistDetail => Scroll::new(artist::detail_widget().padding(theme::grid(1.0)))
                 .vertical()
                 .boxed(),
-            Route::ArtistTracks => Scroll::new(artist::all_tracks_widget().padding(theme::grid(1.0)))
-                .vertical()
-                .boxed(),
+            Route::ArtistTracks => {
+                Scroll::new(artist::all_tracks_widget().padding(theme::grid(1.0)))
+                    .vertical()
+                    .boxed()
+            }
             Route::PlaylistDetail => {
                 Scroll::new(playlist::detail_widget().padding(theme::grid(1.0)))
                     .vertical()
@@ -489,109 +464,6 @@ fn audio_content_widget() -> impl Widget<AppState> {
                 }
             },
         )))
-}
-
-fn sidebar_menu_widget() -> impl Widget<AppState> {
-    let menu = Flex::column().with_spacer(12.0);
-    #[cfg(not(windows))]
-    let menu = menu.with_child(search::input_widget().padding(8.0));
-    menu.with_child(sidebar_link_widget(
-        "Главная",
-        Some(&icons::HOME),
-        Nav::Home,
-    ))
-    .with_child(sidebar_link_widget(
-        "Треки",
-        Some(&icons::MUSIC_NOTE),
-        Nav::SavedTracks,
-    ))
-    .with_child(sidebar_link_widget(
-        "Альбомы",
-        Some(&icons::ALBUM),
-        Nav::SavedAlbums,
-    ))
-    .with_child(sidebar_link_widget(
-        "Подкасты",
-        Some(&icons::PODCAST),
-        Nav::Shows,
-    ))
-    .with_child(
-        Flex::column()
-            .with_child(
-                Button::new("Spotify DJ")
-                    .on_click(|ctx, _, _| {
-                        ctx.submit_command(cmd::PLAY_SPOTIFY_DJ.to(cmd::WIDGET_PLAYBACK));
-                    })
-                    .disabled_if(|state: &AppState, _| state.starting_dj)
-                    .expand_width(),
-            )
-            .with_child(Either::new(
-                |state: &AppState, _| state.starting_dj || state.spotify_dj_active,
-                Button::dynamic(|state: &AppState, _| {
-                    if state.changing_dj_mix {
-                        "Меняем подборку…".to_owned()
-                    } else {
-                        "Сменить подборку".to_owned()
-                    }
-                })
-                .on_click(|ctx, _, _| {
-                    ctx.submit_command(cmd::CHANGE_SPOTIFY_DJ_MIX.to(cmd::WIDGET_PLAYBACK));
-                })
-                .disabled_if(|state, _| state.starting_dj || state.changing_dj_mix)
-                .expand_width()
-                .padding((0.0, 4.0, 0.0, 0.0)),
-                Empty,
-            ))
-            .padding((theme::grid(1.0), theme::grid(0.5))),
-    )
-    .padding((8.0, 0.0))
-}
-
-fn sidebar_link_widget(
-    title: &str,
-    icon: Option<&icons::SvgIcon>,
-    link_nav: Nav,
-) -> impl Widget<AppState> {
-    Flex::row()
-        .with_child(
-            icon.map(|i| {
-                i.scale((18.0, 18.0))
-                    .padding_right(theme::grid(1.0))
-                    .boxed()
-            })
-            .unwrap_or_else(|| Empty.boxed()),
-        )
-        .with_child(Label::new(title))
-        .with_flex_spacer(1.0)
-        .padding((theme::grid(2.0), theme::grid(1.0)))
-        .expand_width()
-        .link()
-        .rounded(8.0)
-        .env_scope({
-            let link_nav = link_nav.clone();
-            move |env, nav: &Nav| {
-                env.set(
-                    theme::LINK_COLD_COLOR,
-                    if &link_nav == nav {
-                        env.get(theme::MENU_BUTTON_BG_ACTIVE)
-                    } else {
-                        env.get(theme::MENU_BUTTON_BG_INACTIVE)
-                    },
-                );
-                env.set(
-                    theme::TEXT_COLOR,
-                    if &link_nav == nav {
-                        env.get(theme::MENU_BUTTON_FG_ACTIVE)
-                    } else {
-                        env.get(theme::MENU_BUTTON_FG_INACTIVE)
-                    },
-                );
-            }
-        })
-        .on_left_click(move |ctx, _, _, _| {
-            ctx.submit_command(cmd::NAVIGATE.with(link_nav.clone()));
-        })
-        .lens(AppState::nav)
 }
 
 fn volume_slider() -> impl Widget<AppState> {

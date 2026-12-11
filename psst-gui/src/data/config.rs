@@ -168,6 +168,7 @@ pub struct Config {
     pub queue_behavior: QueueBehavior,
     #[serde(rename = "track_covers_enabled")]
     pub show_track_cover: bool,
+    pub navigation_expanded: bool,
     pub window_size: Size,
     #[cfg(windows)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,6 +224,7 @@ impl Default for Config {
             last_position: Default::default(),
             queue_behavior: Default::default(),
             show_track_cover: true,
+            navigation_expanded: false,
             window_size: Size::new(theme::grid(80.0), theme::grid(100.0)),
             #[cfg(windows)]
             window_placement: None,

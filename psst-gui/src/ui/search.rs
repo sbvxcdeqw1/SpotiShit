@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use druid::{
     widget::{
-        Button, CrossAxisAlignment, Either, Flex, Label, LabelText, List, MainAxisAlignment,
-        Scroll, TextBox,
+        Button, Controller, CrossAxisAlignment, Either, Flex, Label, LabelText, List,
+        MainAxisAlignment, Scroll, TextBox,
     },
-    Data, Env, Insets, Lens, LensExt, RenderContext, Selector, Widget, WidgetExt,
+    Data, Env, Event, EventCtx, Insets, Lens, LensExt, Point, Rect, RenderContext, Selector,
+    Widget, WidgetExt,
 };
 
 use crate::{
@@ -26,6 +27,8 @@ const LOAD_RESULTS: Selector<(Arc<str>, Option<SearchTopic>)> =
     Selector::new("app.search.load-results");
 const OPEN_LINK: Selector<SpotifyUrl> = Selector::new("app.search.open-link");
 const SET_TOPIC: Selector<Option<SearchTopic>> = Selector::new("app.search.set-topic");
+pub(super) const SEARCH_POINTER_DOWN: Selector<Option<Point>> =
+    Selector::new("app.search.pointer-down");
 
 pub fn load_query(ctx: &mut druid::EventCtx, data: &AppState, query: &Arc<str>) {
     if let Some(link) = SpotifyUrl::parse(query) {
@@ -44,6 +47,12 @@ pub fn input_widget() -> impl Widget<AppState> {
     TextBox::new()
         .with_placeholder("Поиск")
         .controller(InputController::new().on_submit(|ctx, query, _| submit(ctx, query)))
+        .on_command(SEARCH_POINTER_DOWN, |ctx, position, _| {
+            let bounds = Rect::from_origin_size(ctx.window_origin(), ctx.size());
+            if ctx.is_focused() && !position.is_some_and(|point| bounds.contains(point)) {
+                ctx.resign_focus();
+            }
+        })
         .with_id(cmd::WIDGET_SEARCH_INPUT)
         .expand_width()
         .lens(AppState::search.then(Search::input))
@@ -134,57 +143,80 @@ fn async_results_widget() -> impl Widget<AppState> {
 }
 
 pub fn attach(root: impl Widget<AppState> + 'static) -> impl Widget<AppState> {
-    root.on_command_async(
-        LOAD_RESULTS,
-        |(q, t)| {
-            let topics = t
-                .map(|t| vec![t])
-                .unwrap_or_else(|| SearchTopic::all().to_vec());
-            let limit = if topics.len() == 1 {
-                INDIVIDUAL_TOPIC_RESULTS_LIMIT
-            } else {
-                NUMBER_OF_RESULTS_PER_TOPIC
-            };
-            WebApi::global().search(&q, &topics, limit)
-        },
-        |_, data, (q, t)| data.search.results.defer((q, t)),
-        |_, data, response| {
-            match &response.1 {
-                Ok(results) => {
-                    log::info!("Catalog search completed ({} tracks)", results.tracks.len())
+    root.controller(DismissSearchFocus)
+        .on_command_async(
+            LOAD_RESULTS,
+            |(q, t)| {
+                let topics = t
+                    .map(|t| vec![t])
+                    .unwrap_or_else(|| SearchTopic::all().to_vec());
+                let limit = if topics.len() == 1 {
+                    INDIVIDUAL_TOPIC_RESULTS_LIMIT
+                } else {
+                    NUMBER_OF_RESULTS_PER_TOPIC
+                };
+                WebApi::global().search(&q, &topics, limit)
+            },
+            |_, data, (q, t)| data.search.results.defer((q, t)),
+            |_, data, response| {
+                match &response.1 {
+                    Ok(results) => {
+                        log::info!("Catalog search completed ({} tracks)", results.tracks.len())
+                    }
+                    Err(error) => log::warn!("Catalog search failed: {error}"),
                 }
-                Err(error) => log::warn!("Catalog search failed: {error}"),
+                data.search.results.update(response);
+            },
+        )
+        .on_command(SET_TOPIC, |ctx, topic, data: &mut AppState| {
+            data.search.topic = *topic;
+            if let Nav::SearchResults(query) = &data.nav {
+                load_query(ctx, data, query);
             }
-            data.search.results.update(response);
-        },
-    )
-    .on_command(SET_TOPIC, |ctx, topic, data: &mut AppState| {
-        data.search.topic = *topic;
-        if let Nav::SearchResults(query) = &data.nav {
-            load_query(ctx, data, query);
-        }
-    })
-    .on_command_async(
-        OPEN_LINK,
-        |l| WebApi::global().load_spotify_link(&l),
-        |_, data, l| data.search.results.defer((l.id(), None)),
-        |ctx, data, (link, result)| {
-            let key = (link.id(), None);
-            if data.search.results.is_deferred(&key) {
-                match result {
-                    Ok(nav) => {
-                        data.search.results.clear();
-                        if let Nav::SearchResults(query) = &data.nav {
-                            if SpotifyUrl::parse(query).map(|link| link.id()) == Some(key.0) {
-                                ctx.submit_command(cmd::NAVIGATE.with(nav));
+        })
+        .on_command_async(
+            OPEN_LINK,
+            |l| WebApi::global().load_spotify_link(&l),
+            |_, data, l| data.search.results.defer((l.id(), None)),
+            |ctx, data, (link, result)| {
+                let key = (link.id(), None);
+                if data.search.results.is_deferred(&key) {
+                    match result {
+                        Ok(nav) => {
+                            data.search.results.clear();
+                            if let Nav::SearchResults(query) = &data.nav {
+                                if SpotifyUrl::parse(query).map(|link| link.id()) == Some(key.0) {
+                                    ctx.submit_command(cmd::NAVIGATE.with(nav));
+                                }
                             }
                         }
+                        Err(error) => data.search.results.reject(key, error),
                     }
-                    Err(error) => data.search.results.reject(key, error),
                 }
-            }
-        },
-    )
+            },
+        )
+}
+
+struct DismissSearchFocus;
+
+impl<W: Widget<AppState>> Controller<AppState, W> for DismissSearchFocus {
+    fn event(
+        &mut self,
+        child: &mut W,
+        ctx: &mut EventCtx,
+        event: &Event,
+        data: &mut AppState,
+        env: &Env,
+    ) {
+        if let Event::MouseDown(mouse) = event {
+            ctx.submit_command(
+                SEARCH_POINTER_DOWN
+                    .with(Some(ctx.to_window(mouse.pos)))
+                    .to(cmd::WIDGET_SEARCH_INPUT),
+            );
+        }
+        child.event(ctx, event, data, env);
+    }
 }
 
 fn loaded_results_widget() -> impl Widget<WithCtx<SearchResults>> {

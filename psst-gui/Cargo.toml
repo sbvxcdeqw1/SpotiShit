@@ -1,6 +1,6 @@
 [package]
 name = "psst-gui"
-version = "1.0.3"
+version = "1.0.4"
 authors = ["Jan Pochyla <jpochyla@gmail.com>"]
 edition = "2021"
 build = "build.rs"
@@ -81,7 +81,7 @@ image = { version = "0.25.6" }
 name = "SpotiShit"
 identifier = "com.jpochyla.psst"
 icon = ["assets/logo.icns"]
-version = "1.0.3"
+version = "1.0.4"
 resources = []
 copyright = "Copyright (c) Jan Pochyla 2024. All rights reserved."
 category = "Music"

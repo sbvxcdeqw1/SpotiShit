@@ -21,7 +21,7 @@ use itertools::Itertools;
 use log::info;
 use parking_lot::Mutex;
 use psst_core::{
-    metadata::{canvas_request, canvas_video_url},
+    metadata::{canvas_request, canvas_video},
     oauth::{self, WebApiToken},
     session::{
         client_token::{ClientTokenProvider, ClientTokenProviderHandle},
@@ -43,9 +43,10 @@ use crate::{
     cmd,
     data::{
         self, utils::sanitize_html_string, Album, AlbumLink, AlbumType, Artist, ArtistAlbums,
-        ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, ArtistTracks, Cached, DatePrecision,
-        Episode, Image, MixedView, Nav, Page, Playlist, PublicUser, SearchResults, SearchTopic,
-        Show, ShowLink, SongRadio, SpotifyUrl, Track, TrackId, TrackLines, UserProfile,
+        ArtistInfo, ArtistLink, ArtistOverview, ArtistStats, ArtistTracks, Cached, CanvasSource,
+        CanvasStream, DatePrecision, Episode, Image, MixedView, Nav, Page, Playlist, PublicUser,
+        SearchResults, SearchTopic, Show, ShowLink, SongRadio, SpotifyUrl, Track, TrackId,
+        TrackLines, UserProfile,
     },
     error::Error,
     ui::credits::TrackCredits,
@@ -1014,6 +1015,145 @@ fn spotify_visual_url(value: &str) -> Option<Arc<str>> {
 }
 
 #[derive(Deserialize)]
+struct CanvasManifest {
+    contents: Vec<CanvasManifestContent>,
+    base_urls: Vec<String>,
+    initialization_template: String,
+    segment_template: String,
+}
+
+#[derive(Deserialize)]
+struct CanvasManifestContent {
+    start_time_millis: u64,
+    end_time_millis: u64,
+    segment_length: u64,
+    profiles: Vec<CanvasProfile>,
+    #[serde(default)]
+    encryption_infos: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct CanvasProfile {
+    id: u32,
+    file_type: String,
+    mime_type: String,
+    video_codec: Option<String>,
+    video_width: Option<u32>,
+    video_height: Option<u32>,
+}
+
+impl CanvasManifest {
+    fn hd_stream(&self) -> Result<CanvasStream, String> {
+        let [content] = self.contents.as_slice() else {
+            return Err("canvas-manifest-multiple-contents".to_string());
+        };
+        if !content.encryption_infos.is_empty() {
+            return Err("canvas-manifest-encrypted".to_string());
+        }
+        if content.start_time_millis != 0
+            || !(1..=12_000).contains(&content.end_time_millis)
+            || !(1..=8).contains(&content.segment_length)
+        {
+            return Err(format!(
+                "canvas-manifest-timing-{}-{}-{}",
+                content.start_time_millis, content.end_time_millis, content.segment_length
+            ));
+        }
+        let profile = content
+            .profiles
+            .iter()
+            .filter(|profile| {
+                let dimensions = profile.video_width.zip(profile.video_height);
+                dimensions.is_some_and(|(width, height)| {
+                    (721..=1080).contains(&width) && (1281..=1920).contains(&height)
+                }) && profile.supported_video()
+            })
+            .max_by_key(|profile| {
+                (
+                    profile.video_height,
+                    profile.video_width,
+                    profile.file_type == "webm",
+                )
+            })
+            .ok_or_else(|| {
+                let sizes = content
+                    .profiles
+                    .iter()
+                    .filter_map(|profile| profile.video_width.zip(profile.video_height))
+                    .map(|(width, height)| format!("{width}x{height}"))
+                    .collect::<std::collections::BTreeSet<_>>();
+                format!("no-supported-hd-profile {sizes:?}")
+            })?;
+
+        let base = self
+            .base_urls
+            .iter()
+            .filter_map(|url| url::Url::parse(url).ok())
+            .find(|url| {
+                url.scheme() == "https"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.path() == "/segments/"
+                    && matches!(
+                        url.host_str(),
+                        Some("video-fa.scdn.co" | "video-cf.spotifycdn.com")
+                    )
+            })
+            .ok_or_else(|| "canvas-manifest-cdn-unavailable".to_string())?;
+        let segment_url = |template: &str, timestamp: u64| {
+            let path = template
+                .replace("{{profile_id}}", &profile.id.to_string())
+                .replace("{{file_type}}", &profile.file_type)
+                .replace("{{segment_timestamp}}", &timestamp.to_string());
+            if !path.starts_with("v1/origins/") || path.contains('{') {
+                return None;
+            }
+            let mut url = base.join(&path).ok()?;
+            if url.origin() != base.origin() || !url.path().starts_with("/segments/v1/origins/") {
+                return None;
+            }
+            if url.query().is_none() {
+                url.set_query(base.query());
+            }
+            Some(url.to_string())
+        };
+        let end = content.end_time_millis.div_ceil(1000);
+        let mut segments = vec![segment_url(&self.initialization_template, 0)
+            .ok_or_else(|| "canvas-manifest-invalid-initialization-url".to_string())?];
+        for timestamp in (0..end).step_by(content.segment_length as usize) {
+            segments.push(
+                segment_url(&self.segment_template, timestamp)
+                    .ok_or_else(|| "canvas-manifest-invalid-segment-url".to_string())?,
+            );
+        }
+        Ok(CanvasStream {
+            mime: format!(
+                "{}; codecs=\"{}\"",
+                profile.mime_type,
+                profile.video_codec.as_deref().unwrap_or_default()
+            ),
+            segments,
+        })
+    }
+}
+
+impl CanvasProfile {
+    fn supported_video(&self) -> bool {
+        match (
+            self.file_type.as_str(),
+            self.mime_type.as_str(),
+            self.video_codec.as_deref(),
+        ) {
+            ("webm", "video/webm", Some("vp9")) => true,
+            ("mp4", "video/mp4", Some(codec)) => codec.strip_prefix("avc1.").is_some_and(|level| {
+                level.len() == 6 && level.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct ReleaseArtist {
     uri: String,
     profile: ReleaseArtistProfile,
@@ -1631,7 +1771,7 @@ impl WebApi {
         self.load(request)
     }
 
-    pub fn get_canvas_preview(&self, track: TrackId) -> Result<Option<Arc<str>>, Error> {
+    pub fn get_canvas_preview(&self, track: TrackId) -> Result<Option<CanvasSource>, Error> {
         let track_uri = format!("spotify:track:{}", track.0.to_base62());
         let (token, client_token) = self.partner_token()?;
         let request =
@@ -1652,9 +1792,110 @@ impl WebApi {
             .with_config()
             .limit(64 * 1024)
             .read_to_vec()?;
-        let canvas = canvas_video_url(&response, &track_uri)
+        let canvas = canvas_video(&response, &track_uri)
             .map_err(|error| Error::WebApiError(error.to_string()))?;
-        Ok(canvas.as_deref().and_then(spotify_visual_url))
+        Ok(canvas.and_then(|canvas| {
+            let url = spotify_visual_url(&canvas.url)?;
+            let stream = if canvas.file_id.is_empty() {
+                self.canvas_manifest_id(&track_uri, &token, &client_token)
+                    .and_then(|file_id| self.canvas_stream(&file_id, &token, &client_token))
+            } else {
+                self.canvas_stream(&canvas.file_id, &token, &client_token)
+            };
+            if std::env::args_os().any(|arg| arg == "--report-canvas-size") {
+                if let Some(cache) = crate::data::Config::cache_dir() {
+                    let result = match &stream {
+                        Ok(_) => "hd-stream-selected".to_string(),
+                        Err(reason) => reason.clone(),
+                    };
+                    let _ = std::fs::write(
+                        cache.join("canvas-source.txt"),
+                        format!("{track_uri}\n{result}"),
+                    );
+                }
+            }
+            let stream = stream.ok().map(Arc::new);
+            Some(CanvasSource { url, stream })
+        }))
+    }
+
+    fn canvas_manifest_id(
+        &self,
+        track_uri: &str,
+        token: &str,
+        client_token: &str,
+    ) -> Result<String, String> {
+        // The legacy Canvas endpoint can return only the direct MP4.
+        // The web player's persisted Canvas query also exposes the manifest ID.
+        let body = json!({
+            "operationName": "canvas",
+            "variables": { "trackUri": track_uri },
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": "575138ab27cd5c1b3e54da54d0a7cc8d85485402de26340c2145f0f6bb5e7a9f"
+                }
+            }
+        });
+        let response = self
+            .agent
+            .post("https://api-partner.spotify.com/pathfinder/v2/query")
+            .header("Authorization", &format!("Bearer {token}"))
+            .header("client-token", client_token)
+            .header("User-Agent", Self::user_agent())
+            .send_json(body)
+            .map_err(|_| "canvas-query-request-failed".to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("canvas-query-http-{}", response.status().as_u16()));
+        }
+        let body: serde_json::Value = response
+            .into_body()
+            .with_config()
+            .limit(64 * 1024)
+            .read_json()
+            .map_err(|_| "canvas-query-invalid-response".to_string())?;
+        if body["errors"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty())
+        {
+            return Err("canvas-query-rejected".to_string());
+        }
+        body.pointer("/data/trackUnion/canvas/fileId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|file_id| !file_id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "canvas-query-has-no-file-id".to_string())
+    }
+
+    fn canvas_stream(
+        &self,
+        file_id: &str,
+        token: &str,
+        client_token: &str,
+    ) -> Result<CanvasStream, String> {
+        if file_id.len() != 32 || !file_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!("invalid-file-id-length-{}", file_id.len()));
+        }
+        let endpoint = format!(
+            "https://spclient.wg.spotify.com/manifests/v9/json/sources/{file_id}/options/supports_drm"
+        );
+        let response = self
+            .agent
+            .get(&endpoint)
+            .header("Authorization", &format!("Bearer {token}"))
+            .header("client-token", client_token)
+            .call()
+            .map_err(|_| "manifest-request-failed".to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("manifest-http-{}", response.status().as_u16()));
+        }
+        let mut response = response.into_body();
+        let manifest: CanvasManifest = response
+            .with_config()
+            .limit(256 * 1024)
+            .read_json()
+            .map_err(|_| "invalid-manifest".to_string())?;
+        manifest.hd_stream()
     }
 
     pub fn get_track_credits(&self, track_id: &str) -> Result<TrackCredits, Error> {
@@ -2490,8 +2731,10 @@ impl WebApi {
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
             return Err(Error::WebApiError("Invalid cover URL".into()));
         }
-        let response =
-            Self::with_retry(|| self.agent.get(parsed.as_str()).call().map_err(Error::from))?;
+        let response = self.agent.get(parsed.as_str()).call()?;
+        if !response.status().is_success() {
+            return Err(Error::WebApiStatus(response.status().as_u16()));
+        }
         let body = response
             .into_body()
             .with_config()

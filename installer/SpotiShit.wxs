@@ -77,6 +77,9 @@
           <Component Id="MenuShortcuts" Guid="B774116F-0D8B-4A18-85E1-429247B6D6BB">
             <Shortcut Id="LaunchSpotiShit" Name="SpotiShit" Target="[INSTALLFOLDER]SpotiShit.exe"
                       WorkingDirectory="INSTALLFOLDER" Icon="SpotiShit.ico" />
+            <Shortcut Id="UninstallSpotiShit" Name="Удалить SpotiShit"
+                      Target="[System64Folder]msiexec.exe" Arguments="/x [ProductCode]"
+                      Icon="SpotiShit.ico" />
             <Shortcut Id="ConfigureSoloist" Name="Настроить Spotify Soloist"
                       Target="[SystemFolder]WindowsPowerShell\v1.0\powershell.exe"
                       Arguments="-NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Setup-Soloist.ps1&quot;"

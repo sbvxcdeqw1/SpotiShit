@@ -2,7 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
     rc::Rc,
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -35,7 +35,7 @@ use windows::{
     },
 };
 
-use crate::data::{AppState, Config, PlaybackState};
+use crate::data::{AppState, CanvasSource, Config, PlaybackState};
 
 const CANVAS_UPDATED: Selector = Selector::new("canvas.updated");
 pub(super) const CANVAS_WHEEL: Selector<f64> = Selector::new("canvas.wheel");
@@ -82,7 +82,7 @@ struct CanvasPage {
 
 struct Canvas<W> {
     cover: WidgetPod<AppState, W>,
-    source: Option<Arc<str>>,
+    source: Option<CanvasSource>,
     controller: Rc<RefCell<Option<ICoreWebView2Controller>>>,
     page: Rc<CanvasPage>,
     sent_media_state: Option<(u32, bool)>,
@@ -449,7 +449,7 @@ impl<W> Canvas<W> {
         let message = HSTRING::from(
             serde_json::json!({
                 "generation": generation,
-                "url": self.source.as_deref(),
+                "source": self.source.as_ref(),
                 "playing": playing,
                 "expanded": self.page.expanded.get(),
                 "sidebar": self.in_sidebar,
@@ -636,6 +636,14 @@ fn show_canvas(
                         return Ok(());
                     }
                     match message.as_str() {
+                        "pointer-down" => {
+                            let _ = sink.submit_command(
+                                super::search::SEARCH_POINTER_DOWN,
+                                None,
+                                crate::cmd::WIDGET_SEARCH_INPUT,
+                            );
+                            return Ok(());
+                        }
                         "mounted" => page.mounted.set(true),
                         "expand" => page.expanded.set(true),
                         "collapse" => page.expanded.set(false),
@@ -643,22 +651,40 @@ fn show_canvas(
                             let Some((kind, payload)) = message.split_once(':') else {
                                 return Ok(());
                             };
-                            let (generation, aspect) =
+                            let (generation, details) =
                                 payload.split_once(':').unwrap_or((payload, ""));
                             if generation.parse::<u32>().ok() != Some(page.generation.get()) {
                                 return Ok(());
                             }
                             match kind {
                                 "ready" => {
-                                    let Ok(aspect) = aspect.parse::<f64>() else {
+                                    let Some((width, height)) = details.split_once('x') else {
                                         return Ok(());
                                     };
+                                    let (Ok(width), Ok(height)) =
+                                        (width.parse::<u32>(), height.parse::<u32>())
+                                    else {
+                                        return Ok(());
+                                    };
+                                    if width == 0 || height == 0 {
+                                        return Ok(());
+                                    }
+                                    let aspect = f64::from(height) / f64::from(width);
                                     if !aspect.is_finite() || !(0.05..=20.0).contains(&aspect) {
                                         return Ok(());
                                     }
                                     page.aspect_height.set(aspect);
                                     page.status.set(CanvasStatus::Playing);
-                                    log::info!("Canvas playback started");
+                                    log::info!("Canvas playback started ({width}×{height})");
+                                    if std::env::args_os().any(|arg| arg == "--report-canvas-size")
+                                    {
+                                        if let Some(cache) = Config::cache_dir() {
+                                            let _ = std::fs::write(
+                                                cache.join("canvas-size.txt"),
+                                                format!("{width}x{height}"),
+                                            );
+                                        }
+                                    }
                                 }
                                 "failed" => {
                                     page.status.set(CanvasStatus::Failed);
@@ -681,11 +707,11 @@ fn show_canvas(
 const CANVAS_DOCUMENT: &str = r#"<!doctype html>
         <html lang="ru">
         <meta charset="utf-8">
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src https:">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src https: blob:; connect-src https://video-fa.scdn.co https://video-cf.spotifycdn.com">
         <style>
           html, body { margin:0; width:100%; height:100%; overflow:hidden; user-select:none; -webkit-user-drag:none; }
-          body { position:relative; border-radius:16px; }
-          body.full-window { background:#100e15; border-radius:0; }
+          body { position:relative; }
+          body.full-window { background:#100e15; }
           video { display:block; width:100%; height:100%; object-fit:contain; }
           body.sidebar video { height:auto; }
           button {
@@ -721,6 +747,7 @@ const CANVAS_DOCUMENT: &str = r#"<!doctype html>
           let press;
           let dragged = false;
           button.addEventListener('pointerdown', event => {
+            host.postMessage('pointer-down');
             document.body.classList.remove('keyboard');
             press = [event.clientX, event.clientY];
             dragged = false;
@@ -749,36 +776,114 @@ const CANVAS_DOCUMENT: &str = r#"<!doctype html>
           });
           let generation;
           let currentSource;
+          let streamJob;
+          let playing = false;
           video.muted = true;
           let frameReported = false;
+          function syncPlayback() {
+            if (currentSource && playing) video.play().catch(() => {});
+            else video.pause();
+          }
+          function stopStream() {
+            if (!streamJob) return;
+            streamJob.controller.abort();
+            URL.revokeObjectURL(streamJob.url);
+            streamJob = undefined;
+          }
+          function useDirectSource() {
+            stopStream();
+            frameReported = false;
+            video.src = currentSource.url;
+            syncPlayback();
+          }
+          function once(target, name, signal) {
+            return new Promise((resolve, reject) => {
+              const listener = new AbortController();
+              function finish(error) {
+                listener.abort();
+                signal.removeEventListener('abort', onAbort);
+                if (error) reject(error);
+                else resolve();
+              }
+              function onAbort() { finish(new Error('Canvas stream cancelled')); }
+              if (signal.aborted) { onAbort(); return; }
+              signal.addEventListener('abort', onAbort, { once: true });
+              target.addEventListener(name, () => finish(), { signal: listener.signal });
+              target.addEventListener('error', () => finish(new Error('Canvas stream failed')),
+                { signal: listener.signal });
+            });
+          }
+          async function useStream(stream) {
+            const media = new MediaSource();
+            const job = {
+              controller: new AbortController(),
+              url: URL.createObjectURL(media),
+            };
+            const signal = job.controller.signal;
+            streamJob = job;
+            const deadline = setTimeout(() => job.controller.abort(), 3000);
+            try {
+              const opened = once(media, 'sourceopen', signal);
+              video.src = job.url;
+              syncPlayback();
+              await opened;
+              const buffer = media.addSourceBuffer(stream.mime);
+              let total = 0;
+              for (const url of stream.segments) {
+                const response = await fetch(url, { signal, credentials: 'omit', redirect: 'error' });
+                if (!response.ok) throw new Error('Canvas segment unavailable');
+                const bytes = await response.arrayBuffer();
+                total += bytes.byteLength;
+                if (total > 8 * 1024 * 1024) throw new Error('Canvas stream too large');
+                if (signal.aborted) throw new Error('Canvas stream cancelled');
+                // Arm the event listeners before feeding the media buffer.
+                const appended = once(buffer, 'updateend', signal);
+                try {
+                  buffer.appendBuffer(bytes);
+                } catch (error) {
+                  appended.catch(() => {});
+                  throw error;
+                }
+                await appended;
+              }
+              if (media.readyState === 'open') media.endOfStream();
+            } catch {
+              if (streamJob === job) useDirectSource();
+            } finally {
+              clearTimeout(deadline);
+            }
+          }
           video.addEventListener('loadeddata', () => {
-            if (currentSource && video.currentSrc === video.src && !frameReported) {
+            if (currentSource && video.currentSrc === video.src && !frameReported &&
+                video.videoWidth && video.videoHeight) {
               frameReported = true;
-              host.postMessage('ready:' + generation + ':' + video.videoHeight / video.videoWidth);
+              host.postMessage('ready:' + generation + ':' + video.videoWidth + 'x' + video.videoHeight);
             }
           });
           video.addEventListener('error', () => {
-            if (currentSource && video.error) host.postMessage('failed:' + generation);
+            if (!currentSource || !video.error || video.currentSrc !== video.src) return;
+            if (streamJob) useDirectSource();
+            else host.postMessage('failed:' + generation);
           });
           host.addEventListener('message', ({data}) => {
             sidebar = data.sidebar;
+            playing = data.playing;
             renderExpanded(data.expanded);
             if (generation !== data.generation) {
               generation = data.generation;
-              currentSource = data.url;
+              stopStream();
+              currentSource = data.source;
               frameReported = false;
               if (currentSource) {
-                video.src = currentSource;
+                const stream = currentSource.stream;
+                if (stream && window.MediaSource?.isTypeSupported(stream.mime)) useStream(stream);
+                else useDirectSource();
               } else {
                 video.removeAttribute('src');
                 video.load();
               }
             }
-            if (currentSource && data.playing) {
-              video.play().catch(() => {});
-            } else {
-              video.pause();
-            }
+            syncPlayback();
           });
           host.postMessage('mounted');
         </script>

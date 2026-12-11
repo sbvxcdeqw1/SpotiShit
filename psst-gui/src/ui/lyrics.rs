@@ -134,9 +134,10 @@ pub fn visible_track(data: &AppState) -> Option<TrackId> {
 }
 
 pub(super) fn sidebar_open(data: &AppState) -> bool {
-    if !data.show_now_playing || matches!(data.nav, Nav::Lyrics) {
-        return false;
-    }
+    data.show_now_playing && !matches!(data.nav, Nav::Lyrics) && panel_available(data)
+}
+
+pub(super) fn panel_available(data: &AppState) -> bool {
     if matches!(data.nav, Nav::Preferences) {
         #[cfg(windows)]
         return data.preferences.active == crate::data::PreferencesTab::Resources;
@@ -256,15 +257,6 @@ impl<W: Widget<AppState>> Widget<AppState> for SidebarWidth<W> {
 
 pub fn lyrics_widget(in_sidebar: bool) -> impl Widget<AppState> {
     let media_gap = if in_sidebar { 6.0 } else { 12.0 };
-    let header = Flex::row()
-        .with_flex_child(
-            Label::new("Сейчас играет").with_font(theme::UI_FONT_MEDIUM),
-            1.0,
-        )
-        .with_child(
-            Button::new("Закрыть").on_click(|ctx, _, _| ctx.submit_command(cmd::TOGGLE_LYRICS)),
-        )
-        .padding((16.0, 12.0));
     let info = Maybe::or_empty(track_info_widget)
         .lens(AppState::playback.then(Playback::now_playing))
         .padding((16.0, 0.0, 16.0, media_gap));
@@ -351,7 +343,7 @@ pub fn lyrics_widget(in_sidebar: bool) -> impl Widget<AppState> {
     let media_inset = if in_sidebar { 8.0 } else { 16.0 };
     let media = track_media_widget(viewport_height.clone()).padding((
         media_inset,
-        0.0,
+        8.0,
         media_inset,
         media_gap,
     ));
@@ -364,12 +356,9 @@ pub fn lyrics_widget(in_sidebar: bool) -> impl Widget<AppState> {
             inner: Scroll::new(body).vertical().content_must_fill(true),
             viewport_height: viewport_height.expect("sidebar viewport"),
         };
-        Flex::column()
-            .with_child(header)
-            .with_flex_child(scroll, 1.0)
+        Flex::column().with_flex_child(scroll, 1.0)
     } else {
         Flex::column()
-            .with_child(header)
             .with_flex_child(media, 2.5)
             .with_child(info)
             .with_flex_child(lyrics, 1.0)
@@ -473,7 +462,7 @@ impl<W: Widget<AppState>> Widget<AppState> for SidebarScroll<W> {
     }
 }
 
-pub(super) fn canvas_source(data: &AppState) -> Option<&Arc<str>> {
+pub(super) fn canvas_source(data: &AppState) -> Option<&crate::data::CanvasSource> {
     match &data.canvas {
         Promise::Resolved { def, val } if Some(*def) == visible_track(data) => val.as_ref(),
         _ => None,

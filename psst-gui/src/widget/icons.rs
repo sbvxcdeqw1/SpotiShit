@@ -40,6 +40,24 @@ pub static BACK: SvgIcon = SvgIcon {
     op: PaintOp::Fill,
 };
 
+pub static NAVIGATION: SvgIcon = SvgIcon {
+    svg_path: "M3 4H21V20H3Z M5 6V18H9V6Z M11 6V18H19V6Z",
+    svg_size: Size::new(24.0, 24.0),
+    op: PaintOp::Fill,
+};
+
+pub static PANEL_EXPAND: SvgIcon = SvgIcon {
+    svg_path: "M3 4H21V20H3Z M5 6V18H19V6Z M9 8L10.4 6.6L15.8 12L10.4 17.4L9 16L13 12Z",
+    svg_size: Size::new(24.0, 24.0),
+    op: PaintOp::Fill,
+};
+
+pub static PANEL_COLLAPSE: SvgIcon = SvgIcon {
+    svg_path: "M3 4H21V20H3Z M5 6V18H19V6Z M15 8L13.6 6.6L8.2 12L13.6 17.4L15 16L11 12Z",
+    svg_size: Size::new(24.0, 24.0),
+    op: PaintOp::Fill,
+};
+
 pub static DOWN: SvgIcon = SvgIcon {
     svg_path: "m -3.7071056,4.292866 c 0.390524,-0.39049 1.023687,-0.39049 1.414217,0 l 7.2928898,7.2929 7.2928998,-7.2929 c 0.3905,-0.39049 1.0237,-0.39049 1.4142,0 0.3905,0.39053 0.3905,1.02369 0,1.41422 l -7.9999898,7.999997 c -0.39053,0.390525 -1.02369,0.390525 -1.41422,0 L -3.7071056,5.707086 c -0.390524,-0.39053 -0.390524,-1.02369 0,-1.41422 z",
     svg_size: Size::new(10.0, 18.0),
