@@ -2,11 +2,26 @@
 
 SpotiShit — открытый форк [Psst](https://github.com/jpochyla/psst) на Rust для Windows. Лицензия проекта — [MIT](LICENSE.md).
 
-## Установка
+## Установка и первый вход
 
 1. Скачайте и запустите [SpotiShit-Setup-x64.msi](https://github.com/sbvxcdeqw1/SpotiShit/releases/latest/download/SpotiShit-Setup-x64.msi).
-2. Откройте SpotiShit и войдите в свой аккаунт Spotify Premium. Для функций Web API укажите собственный Client ID. В [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) укажите Redirect URI `http://127.0.0.1:8888/login` и включите Web API.
-3. Для воспроизведения через Soloist и входа в Spotify DJ скачайте [официальный Spotify Soloist](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates). Откройте **Настроить Spotify Soloist** в меню «Пуск», выберите `soloist.exe` и введите свой ключ при первой привязке.
+2. Войдите в [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) под своим аккаунтом Spotify Premium и создайте приложение. Включите **Web API**, добавьте в **Redirect URIs** адрес `http://127.0.0.1:8888/login` и сохраните настройки.
+3. Скопируйте **Client ID** этого приложения в окно входа SpotiShit и нажмите **«Войти через Spotify»**. Подтвердите вход в браузере. SpotiShit авторизует воспроизведение и Web API по очереди, поэтому во второй вкладке Spotify может попросить подтвердить доступ ещё раз. Вход завершён, когда откроется главное окно SpotiShit.
+
+Если Spotify пишет `redirect_uri: Not matching configuration`, проверьте настройки приложения с тем же Client ID. Сохраните адрес точно как указан выше, включая порт и путь `/login` без слеша на конце, затем начните вход заново. Сообщение об успехе на странице `127.0.0.1` означает, что браузер передал код в SpotiShit. Приложение ещё должно обменять код на токен.
+
+### Настройка Spotify Soloist
+
+Soloist нужен для Spotify DJ и для треков, которым Spotify отклоняет аудиоключ при обычном воспроизведении. Если в приложении появилось сообщение `Spotify refused the audio key. Configure Spotify Soloist to play this track.`, выполните первую привязку:
+
+1. Скачайте [Spotify Soloist для Windows x64](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates) и распакуйте архив.
+2. В меню **Пуск → SpotiShit** откройте **«Настроить Spotify Soloist»** и выберите распакованный `soloist.exe`. Установщик SpotiShit добавляет ярлык настройки.
+3. Создайте личный [ключ Spotify Soloist](https://developer.spotify.com/dashboard/soloist) в аккаунте Premium и введите его в консоли настройки. Это отдельный ключ Soloist. Мастер сохраняет его в зашифрованном виде для текущего пользователя Windows. Держите ключ в секрете.
+4. Оставьте окно настройки открытым. В официальном приложении Spotify на той же локальной сети откройте список устройств Spotify Connect и выберите **SpotiShit**. После привязки запустите трек в SpotiShit. При следующих запусках SpotiShit использует сохранённую привязку.
+
+### VLESS
+
+Для VLESS установите [ProxiFyre](https://github.com/wiresock/ProxiFyre) по его инструкции и запустите службу **ProxiFyreService**. Xray уже входит в установщик SpotiShit. В **Настройки → Основные → Сеть** скопируйте свою ссылку `vless://` и нажмите **«Вставить ссылку VLESS и включить»**. Приложение проверит соединение со Spotify через прокси. На другом ПК или под другим пользователем Windows профиль нужно настроить заново.
 
 ## Возможности
 
@@ -17,7 +32,7 @@ SpotiShit — открытый форк [Psst](https://github.com/jpochyla/psst)
 - Показ нагрузки в **Настройки → Ресурсы**. Настройка VLESS доступна в **Настройки → Основные**.
 - Проверка обновлений Windows при запуске и каждые три часа, пока приложение открыто. При наличии новой версии в верхней панели появится кнопка «Обновить».
 
-Для Canvas нужен [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Для VLESS нужен ProxiFyre. Установщик включает Xray-core 26.11.9, [его исходный код и лицензия](https://github.com/XTLS/Xray-core/tree/v26.11.9) доступны в репозитории XTLS.
+Для Canvas нужен [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Установщик включает Xray-core 26.11.9. [Исходный код и лицензия Xray-core](https://github.com/XTLS/Xray-core/tree/v26.11.9)
 
 ## Сборка
 
