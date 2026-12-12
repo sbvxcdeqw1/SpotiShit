@@ -57,7 +57,11 @@ pub fn saved_tracks_widget() -> impl Widget<AppState> {
         )
         .then(Ctx::in_promise()),
     )
-    .on_command_async(
+}
+
+// Keep like/unlike handlers alive across route changes, including on first launch.
+pub fn attach_tracks(root: impl Widget<AppState> + 'static) -> impl Widget<AppState> {
+    root.on_command_async(
         LOAD_TRACKS,
         |_| WebApi::global().get_saved_tracks().map(SavedTracks::new),
         |_, data, _| {
@@ -77,7 +81,7 @@ pub fn saved_tracks_widget() -> impl Widget<AppState> {
         |_, _, _| {},
         |_, data, (track, r)| {
             if let Err(err) = r {
-                data.error_alert(format!("Could not save track: {err}"));
+                data.error_alert(format!("Не удалось добавить трек в любимые. {err}"));
             } else {
                 if !data.library.contains_track(&track) {
                     data.with_library_mut(|library| library.add_track(track));
@@ -99,7 +103,7 @@ pub fn saved_tracks_widget() -> impl Widget<AppState> {
                 Err(crate::error::Error::WebApiStatus(403)) => {
                     data.error_alert("Spotify refused to edit Liked Songs (403). Check whether the app has access to modify your library.");
                 }
-                Err(err) => data.error_alert(format!("Could not remove track from Liked Songs: {err}")),
+                Err(err) => data.error_alert(format!("Не удалось убрать трек из любимых. {err}")),
             }
         },
     )

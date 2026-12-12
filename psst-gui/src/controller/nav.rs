@@ -45,7 +45,9 @@ impl NavController {
         match &data.nav {
             Nav::Home | Nav::Lyrics | Nav::Preferences => {}
             Nav::SavedTracks => {
-                if !data.library.saved_tracks.is_resolved() {
+                if !data.library.saved_tracks.is_resolved()
+                    && !data.library.saved_tracks.is_deferred(&())
+                {
                     ctx.submit_command(library::LOAD_TRACKS);
                 }
             }
@@ -213,7 +215,7 @@ where
     ) {
         if let LifeCycle::WidgetAdded = event {
             // Loads the library's saved tracks without the user needing to click on the tab.
-            ctx.submit_command(cmd::NAVIGATE.with(Nav::SavedTracks));
+            ctx.submit_command(library::LOAD_TRACKS);
             // Load the last route, or the default.
             ctx.submit_command(
                 cmd::NAVIGATE.with(data.config.last_route.to_owned().unwrap_or_default()),

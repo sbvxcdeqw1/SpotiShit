@@ -21,7 +21,7 @@ struct Handle(NonNull<c_void>);
 impl Handle {
     fn new(raw: *mut c_void) -> Result<Self, Error> {
         NonNull::new(raw).map(Self).ok_or_else(|| {
-            Error::WebApiError(format!(
+            Error::WebApi(format!(
                 "Не удалось подключиться к Soloist: {}",
                 io::Error::last_os_error()
             ))
@@ -128,7 +128,7 @@ impl Connection {
                 return Ok(serde_json::from_value(value)?);
             }
             if kind == Some("error") {
-                return Err(Error::WebApiError(
+                return Err(Error::WebApi(
                     value["message"]
                         .as_str()
                         .unwrap_or("Ошибка Soloist.")
@@ -139,7 +139,7 @@ impl Connection {
                 && kind == Some("auth_state")
                 && value["logged_in"].as_bool() == Some(false)
             {
-                return Err(Error::WebApiError(
+                return Err(Error::WebApi(
                     "Сначала подключите Soloist к Spotify.".into(),
                 ));
             }
@@ -166,12 +166,12 @@ impl Connection {
                 return Ok(serde_json::from_slice(&message)?);
             }
             if kind != WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE || message.len() > 1024 * 1024 {
-                return Err(Error::WebApiError(
+                return Err(Error::WebApi(
                     "Не удалось прочитать ответ Soloist.".into(),
                 ));
             }
         }
-        Err(Error::WebApiError("Soloist не ответил вовремя.".into()))
+        Err(Error::WebApi("Soloist не ответил вовремя.".into()))
     }
 }
 
@@ -179,12 +179,12 @@ fn check(code: u32) -> Result<(), Error> {
     if code == 0 {
         Ok(())
     } else {
-        Err(Error::WebApiError(format!(
+        Err(Error::WebApi(format!(
             "Ошибка связи с Soloist ({code})."
         )))
     }
 }
 
 fn windows_error(error: windows::core::Error) -> Error {
-    Error::WebApiError(format!("Ошибка связи с Soloist: {error}"))
+    Error::WebApi(format!("Ошибка связи с Soloist: {error}"))
 }

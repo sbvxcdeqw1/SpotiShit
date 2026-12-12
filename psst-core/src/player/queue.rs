@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use rand::prelude::SliceRandom;
 
 use super::PlaybackItem;
@@ -13,9 +15,8 @@ pub enum QueueBehavior {
 
 pub struct Queue {
     items: Vec<PlaybackItem>,
-    user_items: Vec<PlaybackItem>,
+    user_items: VecDeque<PlaybackItem>,
     position: usize,
-    user_items_position: usize,
     positions: Vec<usize>,
     behavior: QueueBehavior,
 }
@@ -24,9 +25,8 @@ impl Queue {
     pub fn new() -> Self {
         Self {
             items: Vec::new(),
-            user_items: Vec::new(),
+            user_items: VecDeque::new(),
             position: 0,
-            user_items_position: 0,
             positions: Vec::new(),
             behavior: QueueBehavior::default(),
         }
@@ -34,6 +34,7 @@ impl Queue {
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.user_items.clear();
         self.positions.clear();
         self.position = 0;
     }
@@ -46,18 +47,16 @@ impl Queue {
     }
 
     pub fn add(&mut self, item: PlaybackItem) {
-        self.user_items.push(item);
+        self.user_items.push_back(item);
     }
 
     fn handle_added_queue(&mut self) {
-        if self.user_items.len() > self.user_items_position {
-            self.items.insert(
-                self.positions.len(),
-                self.user_items[self.user_items_position],
-            );
-            self.positions
-                .insert(self.position + 1, self.positions.len());
-            self.user_items_position += 1;
+        if self.position >= self.positions.len() {
+            return;
+        }
+        if let Some(item) = self.user_items.pop_front() {
+            self.positions.insert(self.position + 1, self.items.len());
+            self.items.push(item);
         }
     }
 
@@ -69,11 +68,11 @@ impl Queue {
     fn compute_positions(&mut self) {
         // In the case of switching away from shuffle, the position should be set back to
         // where it appears in the actual playlist order.
-        let playlist_position = if self.positions.len() > 1 {
-            self.positions[self.position]
-        } else {
-            self.position
-        };
+        let playlist_position = self
+            .positions
+            .get(self.position)
+            .copied()
+            .unwrap_or(self.position);
         // Start with an ordered 1:1 mapping.
         self.positions = (0..self.items.len()).collect();
 
@@ -81,8 +80,12 @@ impl Queue {
             // Swap the current position with the first item, so we will start from the
             // beginning, with the full queue ahead of us.  Then shuffle the rest of the
             // items and set the position to 0.
+            if playlist_position >= self.positions.len() {
+                self.position = self.positions.len();
+                return;
+            }
             if self.positions.len() > 1 {
-                self.positions.swap(0, self.position);
+                self.positions.swap(0, playlist_position);
                 self.positions[1..].shuffle(&mut rand::rng());
             }
             self.position = 0;
@@ -101,7 +104,9 @@ impl Queue {
     }
 
     pub fn skip_to_following(&mut self) {
-        self.handle_added_queue();
+        if !matches!(self.behavior, QueueBehavior::LoopTrack) {
+            self.handle_added_queue();
+        }
         self.position = self.following_position();
     }
 
@@ -111,14 +116,14 @@ impl Queue {
     }
 
     pub fn get_following(&self) -> Option<&PlaybackItem> {
-        if let Some(position) = self.positions.get(self.position).copied() {
-            if let Some(item) = self.items.get(position) {
-                return Some(item);
+        self.get_current()?;
+        if !matches!(self.behavior, QueueBehavior::LoopTrack) {
+            if let Some(next) = self.user_items.front() {
+                return Some(next);
             }
-        } else {
-            return self.user_items.first();
         }
-        None
+        self.items
+            .get(*self.positions.get(self.following_position())?)
     }
 
     fn previous_position(&self) -> usize {
@@ -131,19 +136,70 @@ impl Queue {
     }
 
     fn next_position(&self) -> usize {
-        match self.behavior {
-            QueueBehavior::Sequential | QueueBehavior::Random | QueueBehavior::LoopTrack => {
-                self.position + 1
-            }
-            QueueBehavior::LoopAll => (self.position + 1) % self.items.len(),
+        let next = self.position.saturating_add(1);
+        if matches!(self.behavior, QueueBehavior::LoopAll) && next >= self.items.len() {
+            0
+        } else {
+            next.min(self.items.len())
         }
     }
 
     fn following_position(&self) -> usize {
         match self.behavior {
-            QueueBehavior::Sequential | QueueBehavior::Random => self.position + 1,
             QueueBehavior::LoopTrack => self.position,
-            QueueBehavior::LoopAll => (self.position + 1) % self.items.len(),
+            _ => self.next_position(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audio::normalize::NormalizationLevel,
+        item_id::{ItemId, ItemIdType},
+    };
+
+    fn track(id: u128) -> PlaybackItem {
+        PlaybackItem {
+            item_id: ItemId::new(id, ItemIdType::Track),
+            norm_level: NormalizationLevel::Track,
+        }
+    }
+
+    #[test]
+    fn preload_matches_actual_queue() {
+        let mut q = Queue::new();
+        q.fill(vec![track(1), track(2)], 0);
+        assert_eq!(q.get_following(), Some(&track(2)));
+        q.add(track(3));
+        q.add(track(4));
+        q.set_behaviour(QueueBehavior::LoopTrack);
+        q.skip_to_following();
+        assert_eq!(q.get_following(), Some(&track(1)));
+        q.set_behaviour(QueueBehavior::Sequential);
+        for id in [3, 4, 2] {
+            assert_eq!(q.get_following(), Some(&track(id)));
+            q.skip_to_following();
+            assert_eq!(q.get_current(), Some(&track(id)));
+        }
+        assert!(q.get_following().is_none());
+    }
+
+    #[test]
+    fn empty_loop_and_shuffle_boundaries() {
+        let mut q = Queue::new();
+        q.set_behaviour(QueueBehavior::LoopAll);
+        q.skip_to_next();
+        assert!(q.get_following().is_none());
+        q.fill(vec![track(1), track(2)], 1);
+        assert_eq!(q.get_following(), Some(&track(1)));
+        q.set_behaviour(QueueBehavior::Random);
+        q.set_behaviour(QueueBehavior::Random);
+        assert_eq!(q.get_current(), Some(&track(2)));
+        q.set_behaviour(QueueBehavior::Sequential);
+        q.skip_to_next();
+        q.set_behaviour(QueueBehavior::Random);
+        assert!(q.get_current().is_none());
     }
 }

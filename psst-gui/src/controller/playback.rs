@@ -501,17 +501,19 @@ impl PlaybackController {
                     let end_window = Duration::from_secs(3).min(duration / 3);
                     let near_end = !duration.is_zero()
                         && duration.saturating_sub(playing.progress) <= end_window;
-                    if data.playback.state == PlaybackState::Playing && near_end {
-                        if let Some(next) = self.next_ordered_position(data).filter(|&index| {
-                            !ended && matches!(state.status.as_str(), "playing" | "buffering")
-                                && data.playback.queue.get(index).map(|entry| entry.item.id()) == reported_id
-                        }) {
-                            // Soloist already started the intended next track.
-                            self.ordered_position = Some(next);
-                        } else {
-                            self.advance_ordered(data);
-                            return;
-                        }
+                    let expected = self.next_ordered_position(data).filter(|&index| {
+                        changed
+                            && !ended
+                            && matches!(state.status.as_str(), "playing" | "buffering")
+                            && data.playback.queue.get(index).map(|entry| entry.item.id())
+                                == reported_id
+                    });
+                    if let Some(next) = expected {
+                        // Soloist already started the intended next track.
+                        self.ordered_position = Some(next);
+                    } else if data.playback.state == PlaybackState::Playing && near_end {
+                        self.advance_ordered(data);
+                        return;
                     } else if changed && state.status == "buffering" {
                         return;
                     } else if changed {
@@ -651,7 +653,46 @@ impl PlaybackController {
         }
     }
 
+    // On startup only the paused track is persisted. Rebuild the queue from
+    // the matching loaded album before the first transport command.
+    fn restore_album_queue(&mut self, data: &mut AppState) {
+        if !self.restored || self.ordered_position.is_some() || data.playback.queue.len() != 1 {
+            return;
+        }
+        let Some(playing) = &data.playback.now_playing else {
+            return;
+        };
+        let PlaybackOrigin::Album(link) = &playing.origin else {
+            return;
+        };
+        let Some(album) = data.album_detail.album.resolved() else {
+            return;
+        };
+        if album.data.id != link.id {
+            return;
+        }
+        let queue: Vector<_> = album
+            .data
+            .clone()
+            .into_tracks_with_context()
+            .into_iter()
+            .filter(|track| !data.common_ctx.is_unplayable_track(track))
+            .map(|track| QueueEntry {
+                item: Playable::Track(track),
+                origin: playing.origin.clone(),
+            })
+            .collect();
+        if let Some(position) = queue
+            .iter()
+            .position(|entry| entry.item.id() == playing.item.id())
+        {
+            self.ordered_position = Some(position);
+            data.playback.queue = queue;
+        }
+    }
+
     fn skip_next(&mut self, data: &mut AppState) {
+        self.restore_album_queue(data);
         if self.ordered_position.is_some() {
             self.advance_ordered(data);
         } else {
@@ -660,6 +701,7 @@ impl PlaybackController {
     }
 
     fn skip_previous(&mut self, data: &mut AppState) {
+        self.restore_album_queue(data);
         if let Some(position) = self.ordered_position {
             if position == 0 || !self.play_ordered_at(data, position - 1) {
                 self.seek(Duration::ZERO);
@@ -682,6 +724,7 @@ impl PlaybackController {
     }
 
     fn play_restored(&mut self, data: &mut AppState) -> bool {
+        self.restore_album_queue(data);
         let restored = std::mem::take(&mut self.restored);
         if restored {
             if let Some(playing) = &data.playback.now_playing {
@@ -717,7 +760,7 @@ impl PlaybackController {
                 .now_playing
                 .as_ref()
                 .and_then(|playing| {
-                    if matches!(playing.origin, PlaybackOrigin::Library) {
+                    if playing.origin.is_ordered_list() {
                         self.set_queue_behavior(QueueBehavior::Sequential);
                     }
                     data.playback
@@ -913,14 +956,16 @@ where
                             volume: data.playback.volume,
                         }));
                         if !self.soloist_selected {
-                            let behavior =
-                                if data.playback.now_playing.as_ref().is_some_and(|track| {
-                                    matches!(track.origin, PlaybackOrigin::Library)
-                                }) {
-                                    QueueBehavior::Sequential
-                                } else {
-                                    data.playback.queue_behavior
-                                };
+                            let behavior = if data
+                                .playback
+                                .now_playing
+                                .as_ref()
+                                .is_some_and(|track| track.origin.is_ordered_list())
+                            {
+                                QueueBehavior::Sequential
+                            } else {
+                                data.playback.queue_behavior
+                            };
                             self.set_queue_behavior(behavior);
                             if let Some(position) = pending {
                                 self.play(&data.playback.queue, position);
@@ -1191,28 +1236,43 @@ where
                         .now_playing
                         .as_ref()
                         .is_some_and(|playing| playing.item.id() == item.id());
-                let ordered = matches!(payload.origin, PlaybackOrigin::Library | PlaybackOrigin::ArtistTracks(_));
-                let select_ordered_context =
-                    ordered
-                    && (self.ordered_position.is_none()
+                let origin = payload.origin.for_list(&data.nav);
+                let ordered = origin.is_ordered_list();
+                let select_ordered_context = ordered
+                    && (self.ordered_position != Some(payload.position)
                         || self.restored
-                        || data.playback.now_playing.as_ref().is_some_and(|playing| {
-                            playing.origin.to_nav() != payload.origin.to_nav()
-                        }));
+                        || data
+                            .playback
+                            .now_playing
+                            .as_ref()
+                            .is_some_and(|playing| playing.origin.to_nav() != origin.to_nav())
+                        || data.playback.queue.len() != payload.items.len()
+                        || !data
+                            .playback
+                            .queue
+                            .iter()
+                            .zip(&payload.items)
+                            .all(|(entry, item)| entry.item.id() == item.id()));
                 if !same_track || select_ordered_context {
                     data.playback.queue = payload
                         .items
                         .iter()
                         .map(|item| QueueEntry {
-                            origin: payload.origin.to_owned(),
+                            origin: origin.clone(),
                             item: item.to_owned(),
                         })
                         .collect();
                 }
                 if same_track {
-                    if select_ordered_context && (self.soloist_selected || self.restored) {
+                    if select_ordered_context && !self.soloist_selected && !self.restored {
+                        self.set_queue_behavior(QueueBehavior::Sequential);
+                        self.play(&data.playback.queue, payload.position);
+                        ctx.set_handled();
+                        return;
+                    }
+                    if select_ordered_context {
                         if let Some(playing) = &mut data.playback.now_playing {
-                            playing.origin = payload.origin.clone();
+                            playing.origin = origin.clone();
                         }
                         self.ordered_position = Some(payload.position);
                     }
@@ -1231,7 +1291,7 @@ where
                 self.ordered_position = None;
                 for item in payload.items.iter().skip(payload.position).take(3) {
                     if let Some(album) = item.track().and_then(|track| track.album.as_ref()) {
-                        for size in [56.0, 120.0] {
+                        for size in [56.0, 480.0] {
                             if let Some(cover) = album.image(size, size) {
                                 ctx.submit_command(
                                     remote_image::PREFETCH_DATA
@@ -1248,7 +1308,6 @@ where
                 }
                 let context = if payload.position == 0 && payload.items.len() > 1 {
                     match &payload.origin {
-                        PlaybackOrigin::Album(album) => Some(format!("spotify:album:{}", album.id)),
                         PlaybackOrigin::Playlist(playlist) => {
                             Some(format!("spotify:playlist:{}", playlist.id))
                         }
@@ -1474,4 +1533,78 @@ fn random_lowercase_string(len: usize) -> String {
         chars.push('a');
     }
     chars.into_iter().rev().collect()
+}
+
+#[test]
+fn next_song_uses_the_selected_list_even_after_navigation() {
+    use crate::data::{ArtistLink, Nav, Track};
+    let mut data = AppState::default_with_config(Config::default());
+    let mut controller = PlaybackController::new();
+    let artist = ArtistLink::new("artist".into(), "Rae Sremmurd".into());
+    for origin in [PlaybackOrigin::ArtistTop(artist), PlaybackOrigin::Home] {
+        data.playback.queue = ["Black Beatles", "Swang", "This Could Be Us"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let mut track: Track = serde_json::from_value(serde_json::json!({
+                    "name": name, "artists": [], "duration_ms": 180000,
+                    "disc_number": 1, "track_number": index + 1,
+                    "explicit": false, "is_local": false, "is_playable": true
+                }))
+                .unwrap();
+                track.id = TrackId(ItemId::new(index as u128 + 1, ItemIdType::Track));
+                QueueEntry {
+                    origin: origin.clone(),
+                    item: Playable::Track(Arc::new(track)),
+                }
+            })
+            .collect();
+        data.nav = Nav::Preferences;
+        controller.ordered_position = Some(0);
+        assert_eq!(controller.next_ordered_position(&data), Some(1));
+        controller.ordered_position = Some(1);
+        assert_eq!(controller.next_ordered_position(&data), Some(2));
+        controller.ordered_position = Some(2);
+        assert_eq!(controller.next_ordered_position(&data), None);
+    }
+}
+
+#[test]
+fn paused_mid_album_keeps_the_album_order() {
+    use crate::data::{Album, Cached, Track};
+    let mut album: Album = serde_json::from_value(serde_json::json!({
+        "name": "SremmLife 2 (Deluxe)", "id": "album", "album_type": "album",
+        "release_date": null
+    }))
+    .unwrap();
+    let origin = PlaybackOrigin::Album(album.link());
+    assert!(origin.is_ordered_list());
+    for (index, name) in ["Look Alive", "Black Beatles", "Shake It Fast"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut track: Track = serde_json::from_value(serde_json::json!({
+            "name": name, "artists": [], "duration_ms": 180000, "disc_number": 1,
+            "track_number": index + 1, "explicit": false, "is_local": false, "is_playable": true
+        }))
+        .unwrap();
+        track.id = TrackId(ItemId::new(index as u128 + 1, ItemIdType::Track));
+        album.tracks.push_back(Arc::new(track));
+    }
+    let album = Arc::new(album);
+    let mut data = AppState::default_with_config(Config::default());
+    let mut controller = PlaybackController::new();
+    let tracks = album.clone().into_tracks_with_context();
+    data.restore_playback(Playable::Track(tracks[1].clone()), Duration::from_secs(8));
+    controller.restored = true;
+    data.album_detail
+        .album
+        .resolve(album.link(), Cached::fresh(album));
+    controller.restore_album_queue(&mut data);
+    assert_eq!(controller.ordered_position, Some(1));
+    let next = controller.next_ordered_position(&data).unwrap();
+    assert_eq!(
+        data.playback.queue[next].item.name().as_ref(),
+        "Shake It Fast"
+    );
 }

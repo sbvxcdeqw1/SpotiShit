@@ -92,6 +92,26 @@ impl Player {
     }
 
     pub fn next_event(&self) -> Option<PlayerEvent> {
+        loop {
+            let event = self.receive_event()?;
+            // A stopped decoder can still have messages queued behind a skip command.
+            if let PlayerEvent::Position { generation, .. }
+            | PlayerEvent::EndOfTrack { generation } = &event
+            {
+                if *generation != self.playback_mgr.generation()
+                    || !matches!(
+                        self.state,
+                        PlayerState::Playing { .. } | PlayerState::Paused { .. }
+                    )
+                {
+                    continue;
+                }
+            }
+            return Some(event);
+        }
+    }
+
+    fn receive_event(&self) -> Option<PlayerEvent> {
         if let PlayerState::Loading {
             request, deadline, ..
         } = self.state
@@ -132,8 +152,8 @@ impl Player {
                     }
                 }
             }
-            PlayerEvent::Position { position, path } => self.handle_position(position, path),
-            PlayerEvent::EndOfTrack => self.handle_end_of_track(),
+            PlayerEvent::Position { position, path, .. } => self.handle_position(position, path),
+            PlayerEvent::EndOfTrack { .. } => self.handle_end_of_track(),
             PlayerEvent::Loading { .. }
             | PlayerEvent::Playing { .. }
             | PlayerEvent::Pausing { .. }
@@ -518,6 +538,7 @@ pub enum PlayerEvent {
     },
     /// Position of the playback head has changed.
     Position {
+        generation: u64,
         path: MediaPath,
         position: Duration,
     },
@@ -528,7 +549,9 @@ pub enum PlayerEvent {
     },
     /// Player has finished playing a track.  `Loading` or `Playing` might
     /// follow if the queue is not empty, `Stopped` will follow if it is.
-    EndOfTrack,
+    EndOfTrack {
+        generation: u64,
+    },
     /// The queue is empty.
     Stopped,
 }

@@ -33,6 +33,7 @@ use super::{
 pub struct PlaybackManager {
     sink: DefaultAudioSink,
     event_send: Sender<PlayerEvent>,
+    generation: u64,
     current: Option<(MediaPath, Sender<Msg>)>,
 }
 
@@ -42,12 +43,19 @@ impl PlaybackManager {
             sink,
             event_send,
             current: None,
+            generation: 0,
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn play(&mut self, loaded: LoadedPlaybackItem) {
+        self.generation = self.generation.wrapping_add(1);
         let path = loaded.file.path();
         let source = DecoderSource::new(
+            self.generation,
             loaded.file,
             loaded.source,
             loaded.norm_factor,
@@ -83,6 +91,7 @@ impl PlaybackManager {
             // is slightly hacky. The alternative would be propagating `event_send` into the
             // worker.
             let _ = self.event_send.send(PlayerEvent::Position {
+                generation: self.generation,
                 path: path.to_owned(),
                 position,
             });
@@ -91,6 +100,7 @@ impl PlaybackManager {
 }
 
 pub struct DecoderSource {
+    generation: u64,
     file: MediaFile,
     actor: ActorHandle<Msg>,
     consumer: Consumer<f32>,
@@ -107,6 +117,7 @@ pub struct DecoderSource {
 
 impl DecoderSource {
     pub fn new(
+        generation: u64,
         file: MediaFile,
         decoder: AudioDecoder,
         norm_factor: f32,
@@ -148,6 +159,7 @@ impl DecoderSource {
 
         Self {
             file,
+            generation,
             actor,
             consumer,
             event_send,
@@ -197,6 +209,7 @@ impl AudioSource for DecoderSource {
             if self
                 .event_send
                 .try_send(PlayerEvent::Position {
+                    generation: self.generation,
                     path: self.file.path(),
                     position: self.samples_to_duration(position),
                 })
@@ -210,7 +223,13 @@ impl AudioSource for DecoderSource {
         if position >= total_samples {
             // After reading the total number of samples, we stop. Signal to the upper layer
             // this track is over and short-circuit all further reads from this source.
-            if self.event_send.try_send(PlayerEvent::EndOfTrack).is_ok() {
+            if self
+                .event_send
+                .try_send(PlayerEvent::EndOfTrack {
+                    generation: self.generation,
+                })
+                .is_ok()
+            {
                 self.end_of_track = true;
             }
         }

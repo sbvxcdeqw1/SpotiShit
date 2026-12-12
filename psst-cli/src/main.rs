@@ -13,29 +13,22 @@ use psst_core::{
 };
 use std::{env, io, io::BufRead, path::PathBuf, thread};
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
-
-    let args: Vec<String> = env::args().collect();
-    let track_id = args
-        .get(1)
-        .expect("Expected <track_id> in the first parameter");
+    let track_id = env::args().nth(1).ok_or("Usage: psst-cli <track_id>")?;
+    let item_id =
+        ItemId::from_base62(&track_id, ItemIdType::Track).ok_or("Invalid Spotify track ID")?;
     let login_creds = Credentials::from_username_and_password(
-        env::var("SPOTIFY_USERNAME").unwrap(),
-        env::var("SPOTIFY_PASSWORD").unwrap(),
+        env::var("SPOTIFY_USERNAME").map_err(|_| "Missing SPOTIFY_USERNAME")?,
+        env::var("SPOTIFY_PASSWORD").map_err(|_| "Missing SPOTIFY_PASSWORD")?,
     );
     let session = SessionService::with_config(SessionConfig {
         login_creds,
         proxy_url: None,
     });
 
-    start(track_id, session).unwrap();
-}
-
-fn start(track_id: &str, session: SessionService) -> Result<(), Error> {
     let cdn = Cdn::new(session.clone(), None)?;
     let cache = Cache::new(PathBuf::from("cache"))?;
-    let item_id = ItemId::from_base62(track_id, ItemIdType::Track).unwrap();
     play_item(
         session,
         cdn,
@@ -44,7 +37,8 @@ fn start(track_id: &str, session: SessionService) -> Result<(), Error> {
             item_id,
             norm_level: NormalizationLevel::Track,
         },
-    )
+    )?;
+    Ok(())
 }
 
 fn play_item(
@@ -61,42 +55,26 @@ fn play_item(
     let _ui_thread = thread::spawn({
         let player_sender = player.sender();
 
-        player_sender
-            .send(PlayerEvent::Command(PlayerCommand::LoadQueue {
-                items: vec![item, item, item],
-                position: 0,
-            }))
-            .unwrap();
+        player_sender.send(PlayerEvent::Command(PlayerCommand::LoadQueue {
+            items: vec![item, item, item],
+            position: 0,
+        }))?;
 
         move || {
-            for line in io::stdin().lock().lines() {
-                match line.as_ref().map(|s| s.as_str()) {
-                    Ok("p") => {
-                        player_sender
-                            .send(PlayerEvent::Command(PlayerCommand::Pause))
-                            .unwrap();
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                let command = match line.trim() {
+                    "p" => PlayerCommand::Pause,
+                    "r" => PlayerCommand::Resume,
+                    "s" => PlayerCommand::Stop,
+                    "<" => PlayerCommand::Previous,
+                    ">" => PlayerCommand::Next,
+                    _ => {
+                        log::warn!("unknown command");
+                        continue;
                     }
-                    Ok("r") => {
-                        player_sender
-                            .send(PlayerEvent::Command(PlayerCommand::Resume))
-                            .unwrap();
-                    }
-                    Ok("s") => {
-                        player_sender
-                            .send(PlayerEvent::Command(PlayerCommand::Stop))
-                            .unwrap();
-                    }
-                    Ok("<") => {
-                        player_sender
-                            .send(PlayerEvent::Command(PlayerCommand::Previous))
-                            .unwrap();
-                    }
-                    Ok(">") => {
-                        player_sender
-                            .send(PlayerEvent::Command(PlayerCommand::Next))
-                            .unwrap();
-                    }
-                    _ => log::warn!("unknown command"),
+                };
+                if player_sender.send(PlayerEvent::Command(command)).is_err() {
+                    break;
                 }
             }
         }

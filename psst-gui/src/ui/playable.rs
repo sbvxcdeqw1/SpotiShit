@@ -142,8 +142,7 @@ pub trait PlayableIter {
     fn for_each(&self, cb: impl FnMut(Playable, usize));
 }
 
-// This should change to a more specific name as it could be confusing for others
-// As at the moment this is only used for the home page!
+// The playback controller distinguishes the Home shelf from artist highlights.
 impl PlayableIter for Vector<Arc<Track>> {
     fn origin(&self) -> PlaybackOrigin {
         PlaybackOrigin::Home

@@ -57,6 +57,7 @@ pub fn preview<W: Widget<AppState>>(
         host_bounds: None,
         bounds: None,
         frame: Rect::ZERO,
+        reveal: 0.0,
         viewport: None,
         in_sidebar: sidebar_height.is_some(),
         sidebar_height,
@@ -92,6 +93,7 @@ struct Canvas<W> {
     host_bounds: Option<RECT>,
     bounds: Option<RECT>,
     frame: Rect,
+    reveal: f64,
     viewport: Option<(Point, Rect)>,
     in_sidebar: bool,
     sidebar_height: Option<Rc<Cell<f64>>>,
@@ -110,6 +112,18 @@ impl<W> Drop for Canvas<W> {
 
 impl<W: Widget<AppState>> Widget<AppState> for Canvas<W> {
     fn event(&mut self, ctx: &mut EventCtx, event: &Event, data: &mut AppState, env: &Env) {
+        if let Event::AnimFrame(ns) = event {
+            let target = if data.canvas_expanded { 1.0 } else { 0.0 };
+            if self.in_sidebar && self.reveal != target {
+                let step = (*ns as f64 / 230_000_000.0).min(0.25);
+                self.reveal += (target - self.reveal).clamp(-step, step);
+                ctx.request_layout();
+                ctx.request_paint();
+                if self.reveal != target {
+                    ctx.request_anim_frame();
+                }
+            }
+        }
         if let Event::Timer(token) = event {
             if self.idle_timer == Some(*token) {
                 self.idle_timer = None;
@@ -154,6 +168,7 @@ impl<W: Widget<AppState>> Widget<AppState> for Canvas<W> {
             self.page
                 .expanded
                 .set(self.in_sidebar && data.canvas_expanded);
+            self.reveal = if data.canvas_expanded { 1.0 } else { 0.0 };
             self.sync_source(data);
             if self.source.is_some() {
                 self.ensure_webview(ctx.window(), ctx.get_external_handle(), ctx.widget_id());
@@ -165,6 +180,10 @@ impl<W: Widget<AppState>> Widget<AppState> for Canvas<W> {
         self.cover.update(ctx, data, env);
         if self.in_sidebar && old.window_viewport != data.window_viewport {
             ctx.request_layout();
+        }
+        if self.in_sidebar && old.canvas_expanded != data.canvas_expanded {
+            self.page.expanded.set(data.canvas_expanded);
+            ctx.request_anim_frame();
         }
         if self.sync_source(data) {
             self.set_host_bounds(None);
@@ -195,7 +214,7 @@ impl<W: Widget<AppState>> Widget<AppState> for Canvas<W> {
                     width,
                     viewport_height.get(),
                     self.page.aspect_height.get(),
-                    data.canvas_expanded,
+                    self.reveal,
                 )
             } else {
                 width = width.min(370.0);
@@ -287,20 +306,21 @@ impl<W: Widget<AppState>> Widget<AppState> for Canvas<W> {
     }
 }
 
-fn sidebar_canvas_height(
-    width: f64,
-    viewport_height: f64,
-    aspect_height: f64,
-    expanded: bool,
-) -> f64 {
-    let full_height = width * aspect_height;
-    if expanded {
-        full_height
-    } else {
-        // The WebView clips the bottom of the video while keeping its full width.
-        // The outer sidebar scroll can reveal the rest of the track information.
-        (full_height * 0.88).min(viewport_height * 0.94)
-    }
+fn sidebar_canvas_height(width: f64, viewport_height: f64, aspect_height: f64, reveal: f64) -> f64 {
+    // Animate only the bottom crop. The source stays pinned to the top at full width.
+    let full = width * aspect_height;
+    let preview = (full * 0.88).min(viewport_height * 0.94);
+    let eased = reveal * reveal * (3.0 - 2.0 * reveal);
+    preview + (full - preview) * eased
+}
+
+#[test]
+fn canvas_reveal_keeps_full_height_and_reverses_smoothly() {
+    let height = |progress| sidebar_canvas_height(540.0, 800.0, 16.0 / 9.0, progress);
+    assert_eq!(height(0.0), 752.0);
+    assert_eq!(height(1.0), 960.0);
+    assert_eq!(height(0.5), 856.0);
+    assert!(height(0.1) < height(0.2));
 }
 
 struct ComApartment;
@@ -713,7 +733,12 @@ const CANVAS_DOCUMENT: &str = r#"<!doctype html>
           body { position:relative; }
           body.full-window { background:#100e15; }
           video { display:block; width:100%; height:100%; object-fit:contain; }
-          body.sidebar video { height:auto; }
+          body.sidebar { clip-path:inset(0 round 14px); }
+          body.sidebar video { height:auto; object-position:50% 0; }
+          @media (prefers-reduced-motion:no-preference) {
+            video.reveal { animation:enter 180ms ease-out; }
+            @keyframes enter { from { opacity:0.65; } to { opacity:1; } }
+          }
           button {
             appearance:none; position:absolute; inset:0; width:100%; padding:0;
             background:transparent; cursor:pointer; color:white;
@@ -821,18 +846,39 @@ const CANVAS_DOCUMENT: &str = r#"<!doctype html>
             };
             const signal = job.controller.signal;
             streamJob = job;
-            const deadline = setTimeout(() => job.controller.abort(), 3000);
+            // Fetch one segment ahead, but append in manifest order. A slow
+            // connection should only fall back when progress actually stalls.
+            let deadline;
+            function resetDeadline() {
+              clearTimeout(deadline);
+              deadline = setTimeout(() => job.controller.abort(), 3000);
+            }
+            async function download(url) {
+              const response = await fetch(url, { signal, credentials: 'omit', redirect: 'error' });
+              if (!response.ok) throw new Error('Canvas segment unavailable');
+              return response.arrayBuffer();
+            }
+            function schedule(index) {
+              if (index >= stream.segments.length) return;
+              const pending = download(stream.segments[index]);
+              pending.catch(() => {}); // May be cancelled before the next append.
+              return pending;
+            }
+            resetDeadline();
             try {
+              let pending = schedule(0);
               const opened = once(media, 'sourceopen', signal);
               video.src = job.url;
               syncPlayback();
               await opened;
               const buffer = media.addSourceBuffer(stream.mime);
               let total = 0;
-              for (const url of stream.segments) {
-                const response = await fetch(url, { signal, credentials: 'omit', redirect: 'error' });
-                if (!response.ok) throw new Error('Canvas segment unavailable');
-                const bytes = await response.arrayBuffer();
+              for (let i = 0; i < stream.segments.length; i++) {
+                const next = schedule(i + 1);
+                const bytes = await pending;
+                pending = next;
+                if (signal.aborted) throw new Error('Canvas stream cancelled');
+                resetDeadline();
                 total += bytes.byteLength;
                 if (total > 8 * 1024 * 1024) throw new Error('Canvas stream too large');
                 if (signal.aborted) throw new Error('Canvas stream cancelled');
@@ -846,6 +892,7 @@ const CANVAS_DOCUMENT: &str = r#"<!doctype html>
                 }
                 await appended;
               }
+              if (signal.aborted) throw new Error('Canvas stream cancelled');
               if (media.readyState === 'open') media.endOfStream();
             } catch {
               if (streamJob === job) useDirectSource();
@@ -857,6 +904,7 @@ const CANVAS_DOCUMENT: &str = r#"<!doctype html>
             if (currentSource && video.currentSrc === video.src && !frameReported &&
                 video.videoWidth && video.videoHeight) {
               frameReported = true;
+              video.classList.add('reveal');
               host.postMessage('ready:' + generation + ':' + video.videoWidth + 'x' + video.videoHeight);
             }
           });
@@ -872,6 +920,7 @@ const CANVAS_DOCUMENT: &str = r#"<!doctype html>
             if (generation !== data.generation) {
               generation = data.generation;
               stopStream();
+              video.classList.remove('reveal');
               currentSource = data.source;
               frameReported = false;
               if (currentSource) {

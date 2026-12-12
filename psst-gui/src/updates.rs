@@ -280,3 +280,30 @@ impl<W: Widget<AppState>> Controller<AppState, W> for CheckTimer {
         child.event(ctx, event, data, env);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installer_version_boundaries() {
+        assert_eq!(windows_installer_version("1.0.10"), Some([1, 0, 10]));
+        assert_eq!(
+            windows_installer_version("255.255.65535"),
+            Some([255, 255, 65535])
+        );
+        for invalid in ["1.0", "1.0.0.1", "1.2.3-beta", "256.0.0", "0.0.65536"] {
+            assert!(windows_installer_version(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn installer_needs_matching_length_and_digest() {
+        let hash = format!("{:x}", Sha256::digest(b"abc"));
+        let verify = |data: &[u8]| verify_package(data, std::io::sink(), 3, &hash);
+        assert!(verify(b"abc").is_ok());
+        assert!(verify(b"ab").is_err());
+        assert!(verify(b"abcd").is_err());
+        assert!(verify(b"abd").is_err());
+    }
+}

@@ -27,6 +27,7 @@ pub struct Delegate {
     credits_window: Option<WindowId>,
     artwork_window: Option<WindowId>,
     image_pool: Option<ThreadPool>,
+    player_images: Option<ThreadPool>,
     pending_images: HashMap<Arc<str>, Vec<Target>>,
     #[cfg(not(windows))]
     size_updated: bool,
@@ -40,6 +41,7 @@ impl Delegate {
             credits_window: None,
             artwork_window: None,
             image_pool: None,
+            player_images: None,
             pending_images: HashMap::new(),
             #[cfg(not(windows))]
             size_updated: false,
@@ -317,9 +319,13 @@ impl Delegate {
             return Handled::Yes;
         }
 
-        let is_prefetch = cmd.is(remote_image::PREFETCH_DATA);
+        let nearby = cmd.is(remote_image::NEARBY_DATA);
+        let is_prefetch = nearby || cmd.is(remote_image::PREFETCH_DATA);
+        let priority = cmd.is(remote_image::PLAYER_DATA) || cmd.is(remote_image::PREFETCH_DATA);
         if let Some(location) = cmd
             .get(remote_image::REQUEST_DATA)
+            .or_else(|| cmd.get(remote_image::NEARBY_DATA))
+            .or_else(|| cmd.get(remote_image::PLAYER_DATA))
             .or_else(|| cmd.get(remote_image::PREFETCH_DATA))
             .cloned()
         {
@@ -336,6 +342,14 @@ impl Delegate {
                     ctx.submit_command(remote_image::PROVIDE_DATA.with(payload).to(target));
                 }
             } else {
+                if nearby
+                    && self
+                        .image_pool
+                        .as_ref()
+                        .is_some_and(|p| p.queued_count() >= 12)
+                {
+                    return Handled::Yes;
+                }
                 let targets = if is_prefetch {
                     Vec::new()
                 } else {
@@ -343,19 +357,23 @@ impl Delegate {
                 };
                 self.pending_images.insert(location.clone(), targets);
                 let sink = ctx.get_external_handle();
-                self.image_pool
-                    .get_or_insert_with(|| ThreadPool::with_name("image_loading".into(), 8))
-                    .execute(move || {
-                        let image = match WebApi::global().get_image(location.clone()) {
-                            Ok(image) => Some(image),
-                            Err(err) => {
-                                log::warn!("failed to fetch image: {err}");
-                                None
-                            }
-                        };
-                        let _ =
-                            sink.submit_command(IMAGE_LOADED, (location, image), Target::Global);
-                    });
+                let pool = if priority {
+                    self.player_images
+                        .get_or_insert_with(|| ThreadPool::with_name("player_art".into(), 2))
+                } else {
+                    self.image_pool
+                        .get_or_insert_with(|| ThreadPool::with_name("image_loading".into(), 6))
+                };
+                pool.execute(move || {
+                    let image = match WebApi::global().get_image(location.clone()) {
+                        Ok(image) => Some(image),
+                        Err(err) => {
+                            log::warn!("failed to fetch image: {err}");
+                            None
+                        }
+                    };
+                    let _ = sink.submit_command(IMAGE_LOADED, (location, image), Target::Global);
+                });
             }
             Handled::Yes
         } else {

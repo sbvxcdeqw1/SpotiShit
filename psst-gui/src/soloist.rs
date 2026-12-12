@@ -336,10 +336,10 @@ impl Installation {
         #[cfg(windows)]
         command.arg("-OwnerJob").arg(process_job_name()?);
         execute(command, Duration::from_secs(12), false).map_err(|error| {
-            Error::WebApiError(format!("Could not start Spotify Soloist: {error}"))
+            Error::WebApi(format!("Could not start Spotify Soloist: {error}"))
         })?;
         let endpoint = self.ready_endpoint().ok_or_else(|| {
-            Error::WebApiError("Spotify Soloist did not open its local control port.".into())
+            Error::WebApi("Spotify Soloist did not open its local control port.".into())
         })?;
         self.managed_endpoint.set(Some(endpoint));
         Ok(endpoint.1)
@@ -466,7 +466,7 @@ mod windows_job {
         static OWNER: OnceLock<Result<Job, String>> = OnceLock::new();
         match OWNER.get_or_init(|| Job::create().map_err(|error| error.to_string())) {
             Ok(job) => Ok(job),
-            Err(error) => Err(Error::WebApiError(format!(
+            Err(error) => Err(Error::WebApi(format!(
                 "Could not manage Psst's background processes: {error}"
             ))),
         }
@@ -507,7 +507,7 @@ mod windows_job {
             Ok(())
         };
         attach().map_err(|error| {
-            Error::WebApiError(format!(
+            Error::WebApi(format!(
                 "Не удалось привязать процесс VLESS к Psst: {error}"
             ))
         })
@@ -602,11 +602,11 @@ fn execute(mut command: Command, timeout: Duration, capture: bool) -> Result<Vec
         Ok(Some(status)) if status.success() => match reader {
             Some(reader) => reader
                 .join()
-                .map_err(|_| Error::WebApiError("Could not read Soloist status.".into()))?
+                .map_err(|_| Error::WebApi("Could not read Soloist status.".into()))?
                 .map_err(Error::from),
             None => Ok(Vec::new()),
         },
-        Ok(Some(status)) => Err(Error::WebApiError(format!(
+        Ok(Some(status)) => Err(Error::WebApi(format!(
             "Spotify Soloist exited with code {}.",
             status.code().unwrap_or(-1)
         ))),
@@ -615,7 +615,7 @@ fn execute(mut command: Command, timeout: Duration, capture: bool) -> Result<Vec
             let _ = child.wait();
             match other {
                 Err(error) => Err(Error::from(error)),
-                _ => Err(Error::WebApiError(
+                _ => Err(Error::WebApi(
                     "Spotify Soloist did not respond.".into(),
                 )),
             }
@@ -838,11 +838,11 @@ fn advance_dj_mix(installation: &Installation, port: u16) -> Result<Snapshot, Er
     let mut connection = DjConnection::connect(port)?;
     let mut state = connection.initial_state(installation, deadline)?;
     if !state.is_active || state.context_uri() != Some(DJ_CONTEXT) {
-        return Err(Error::WebApiError("Сначала запустите Spotify DJ.".into()));
+        return Err(Error::WebApi("Сначала запустите Spotify DJ.".into()));
     }
     let queue = connection.queue(installation, deadline)?;
     if queue.upcoming.iter().any(|entry| entry.source == "queue") {
-        return Err(Error::WebApiError(
+        return Err(Error::WebApi(
             "В очереди есть треки, добавленные вручную. Смена подборки пропустила бы их.".into(),
         ));
     }
@@ -861,7 +861,7 @@ fn advance_dj_mix(installation: &Installation, port: u16) -> Result<Snapshot, Er
             connection.volume(installation, 0, mute_deadline)?;
             while state.volume != Some(0) {
                 if Instant::now() >= mute_deadline {
-                    return Err(Error::WebApiError(
+                    return Err(Error::WebApi(
                         "Не удалось приглушить переход DJ.".into(),
                     ));
                 }
@@ -921,7 +921,7 @@ fn skip_to_dj_boundary(
         let mut reconnect = connection.skip(installation, ack_deadline).is_err();
         loop {
             if Instant::now() >= step_deadline {
-                return Err(Error::WebApiError(
+                return Err(Error::WebApi(
                     "Spotify не подтвердил переход. Дальнейшие пропуски остановлены.".into(),
                 ));
             }
@@ -942,7 +942,7 @@ fn skip_to_dj_boundary(
                 }
             };
             if !state.is_active || state.context_uri().is_some_and(|uri| uri != DJ_CONTEXT) {
-                return Err(Error::WebApiError(
+                return Err(Error::WebApi(
                     "Spotify DJ переключился на другое устройство.".into(),
                 ));
             }
@@ -982,7 +982,7 @@ fn skip_to_dj_boundary(
             thread::sleep(Duration::from_millis(20));
         }
     }
-    Err(Error::WebApiError(
+    Err(Error::WebApi(
         "Spotify не вернул следующую подборку вовремя.".into(),
     ))
 }
@@ -997,7 +997,7 @@ fn prefetch_next_cover(
     for next in &queue.upcoming {
         let covers = images(&next.item.decorations);
         let player = Image::at_least_of_size(&covers, 56.0, 56.0);
-        let lyrics = Image::at_least_of_size(&covers, 120.0, 120.0);
+        let lyrics = Image::at_least_of_size(&covers, 480.0, 480.0);
         for image in player
             .into_iter()
             .chain(lyrics.filter(|image| player.is_none_or(|cover| cover.url != image.url)))
@@ -1093,7 +1093,7 @@ fn run(
                         uri.trim_start_matches("spotify:track:"),
                         ItemIdType::Track,
                     )
-                    .ok_or_else(|| Error::WebApiError("Invalid Spotify track URI.".into()))?;
+                    .ok_or_else(|| Error::WebApi("Invalid Spotify track URI.".into()))?;
                     installation.control(
                         current_port,
                         &["play".into(), context.as_ref().unwrap_or(&uri).clone()],
@@ -1133,7 +1133,7 @@ fn run(
                         let deadline = Instant::now() + Duration::from_secs(3);
                         while !installation.snapshot(current_port)?.is_active {
                             if Instant::now() >= deadline {
-                                return Err(Error::WebApiError(
+                                return Err(Error::WebApi(
                                     "Could not switch DJ playback to Soloist.".into(),
                                 ));
                             }
@@ -1156,7 +1156,7 @@ fn run(
             }
             Ok(Request::NextDjMix) => {
                 let result = port
-                    .ok_or_else(|| Error::WebApiError("Сначала запустите Spotify DJ.".into()))
+                    .ok_or_else(|| Error::WebApi("Сначала запустите Spotify DJ.".into()))
                     .and_then(|current_port| advance_dj_mix(&installation, current_port));
                 let result = match result {
                     Ok(state) => {
@@ -1191,7 +1191,7 @@ fn run(
                     pending = None;
                 }
                 next_poll = Instant::now();
-                port.ok_or_else(|| Error::WebApiError("Spotify Soloist is not running.".into()))
+                port.ok_or_else(|| Error::WebApi("Spotify Soloist is not running.".into()))
                     .and_then(|port| installation.control(port, &args, false).map(|_| ()))
             }
             Ok(Request::Disable) => {

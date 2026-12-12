@@ -189,6 +189,7 @@ pub enum PlaybackOrigin {
     Home,
     Library,
     ArtistTracks(ArtistLink),
+    ArtistTop(ArtistLink),
     Album(AlbumLink),
     Playlist(PlaylistLink),
     Show(ShowLink),
@@ -197,11 +198,33 @@ pub enum PlaybackOrigin {
 }
 
 impl PlaybackOrigin {
+    pub fn for_list(&self, nav: &Nav) -> Self {
+        // Plain track vectors are used by both Home and the artist overview.
+        match (self, nav) {
+            (Self::Home, Nav::ArtistDetail(artist) | Nav::ArtistTracks(artist)) => {
+                Self::ArtistTop(artist.clone())
+            }
+            _ => self.clone(),
+        }
+    }
+
+    pub fn is_ordered_list(&self) -> bool {
+        matches!(
+            self,
+            Self::Library
+                | Self::Home
+                | Self::ArtistTop(_)
+                | Self::ArtistTracks(_)
+                | Self::Album(_)
+        )
+    }
+
     pub fn to_nav(&self) -> Nav {
         match &self {
             PlaybackOrigin::Home => Nav::Home,
             PlaybackOrigin::Library => Nav::SavedTracks,
             PlaybackOrigin::ArtistTracks(link) => Nav::ArtistTracks(link.clone()),
+            PlaybackOrigin::ArtistTop(link) => Nav::ArtistDetail(link.clone()),
             PlaybackOrigin::Album(link) => Nav::AlbumDetail(link.clone(), None),
             PlaybackOrigin::Playlist(link) => Nav::PlaylistDetail(link.clone()),
             PlaybackOrigin::Show(link) => Nav::ShowDetail(link.clone()),
@@ -216,7 +239,9 @@ impl fmt::Display for PlaybackOrigin {
         match &self {
             PlaybackOrigin::Home => f.write_str("Главная"),
             PlaybackOrigin::Library => f.write_str("Любимые треки"),
-            PlaybackOrigin::ArtistTracks(link) => link.name.fmt(f),
+            PlaybackOrigin::ArtistTracks(link) | PlaybackOrigin::ArtistTop(link) => {
+                link.name.fmt(f)
+            }
             PlaybackOrigin::Album(link) => link.name.fmt(f),
             PlaybackOrigin::Playlist(link) => link.name.fmt(f),
             PlaybackOrigin::Show(link) => link.name.fmt(f),
@@ -231,4 +256,19 @@ pub struct PlaybackPayload {
     pub origin: PlaybackOrigin,
     pub items: Vector<Playable>,
     pub position: usize,
+}
+
+#[test]
+fn ordered_lists_keep_their_source() {
+    let artist = ArtistLink::new("artist".into(), "Rae Sremmurd".into());
+    let nav = Nav::ArtistDetail(artist.clone());
+    let popular = PlaybackOrigin::Home.for_list(&nav);
+    assert!(popular.is_ordered_list());
+    assert_eq!(popular.to_nav(), nav);
+    let all = PlaybackOrigin::ArtistTracks(artist.clone()).for_list(&Nav::ArtistTracks(artist));
+    assert!(all.is_ordered_list());
+    assert_ne!(popular.to_nav(), all.to_nav());
+    assert!(PlaybackOrigin::Home.for_list(&Nav::Home).is_ordered_list());
+    assert!(PlaybackOrigin::Library.is_ordered_list());
+    assert!(!PlaybackOrigin::Search("test".into()).is_ordered_list());
 }

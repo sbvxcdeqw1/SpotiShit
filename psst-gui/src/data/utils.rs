@@ -61,19 +61,28 @@ pub struct Image {
 }
 
 impl Image {
-    pub fn fits(&self, width: f64, height: f64) -> bool {
-        if let (Some(w), Some(h)) = (self.width, self.height) {
-            (w as f64) < width && (h as f64) < height
-        } else {
-            true // Unknown dimensions, treat as fitting.
-        }
-    }
-
     pub fn at_least_of_size(images: &Vector<Self>, width: f64, height: f64) -> Option<&Self> {
-        images
-            .iter()
-            .rev()
-            .find(|img| !img.fits(width, height))
+        // Spotify may return covers in either order. Both dimensions must fit.
+        let mut largest = None;
+        let mut smallest_fit = None;
+        for image in images {
+            let (Some(w), Some(h)) = (image.width, image.height) else {
+                continue;
+            };
+            let area = w as u128 * h as u128;
+            if largest.is_none_or(|(size, _)| area > size) {
+                largest = Some((area, image));
+            }
+            if w as f64 >= width
+                && h as f64 >= height
+                && smallest_fit.is_none_or(|(size, _)| area < size)
+            {
+                smallest_fit = Some((area, image));
+            }
+        }
+        smallest_fit
+            .or(largest)
+            .map(|(_, image)| image)
             .or_else(|| images.back())
     }
 
@@ -170,4 +179,26 @@ where
 pub fn sanitize_html_string(text: &str) -> Arc<str> {
     let sanitized = sanitize_str(&DEFAULT, text).unwrap_or_default();
     Arc::from(sanitized.replace("&amp;", "&"))
+}
+
+#[test]
+fn cover_selection_is_order_independent() {
+    for sizes in [[640, 300, 64], [64, 640, 300]] {
+        let images = sizes
+            .into_iter()
+            .map(|size| Image {
+                url: size.to_string().into(),
+                width: Some(size),
+                height: Some(size),
+            })
+            .collect();
+        for (request, expected) in [(65., 300), (640., 640), (900., 640)] {
+            assert_eq!(
+                Image::at_least_of_size(&images, request, request)
+                    .unwrap()
+                    .width,
+                Some(expected)
+            );
+        }
+    }
 }

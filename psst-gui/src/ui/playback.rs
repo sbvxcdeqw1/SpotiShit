@@ -88,6 +88,75 @@ pub fn panel_widget() -> impl Widget<AppState> {
         .with_id(cmd::WIDGET_PLAYBACK)
 }
 
+fn like_button() -> impl Widget<NowPlaying> {
+    let heart = druid::widget::Painter::new(|ctx, item: &NowPlaying, env| {
+        let Some(track) = item.item.track() else {
+            return;
+        };
+        let saved = item.library.contains_track(track);
+        let accent = env.get(theme::PLAYER_ACCENT);
+        let center = ctx.size().to_rect().center();
+        let hot = ctx.is_hot();
+        if hot || saved {
+            ctx.fill(
+                druid::kurbo::Circle::new(center, 16.0),
+                &accent.with_alpha(if hot { 0.23 } else { 0.12 }),
+            );
+        }
+        let mut path = druid::kurbo::BezPath::new();
+        path.move_to((17.0, 25.5));
+        path.curve_to((14.0, 23.0), (7.5, 18.5), (7.5, 13.5));
+        path.curve_to((7.5, 8.0), (14.0, 6.5), (17.0, 11.5));
+        path.curve_to((20.0, 6.5), (26.5, 8.0), (26.5, 13.5));
+        path.curve_to((26.5, 18.5), (20.0, 23.0), (17.0, 25.5));
+        path.close_path();
+        if saved {
+            ctx.fill(&path, &accent);
+        } else {
+            let color = if ctx.is_hot() {
+                accent
+            } else {
+                env.get(theme::FOREGROUND_LIGHT)
+            };
+            ctx.stroke(&path, &color, 1.8);
+        }
+    })
+    .fix_size(34.0, 34.0)
+    .on_left_click(|ctx, _, item: &mut NowPlaying, _| {
+        let Some(track) = item.item.track() else {
+            return;
+        };
+        if item.library.contains_track(track) {
+            ctx.submit_command(
+                track_remove::ASK.with(track_remove::TrackRemoval::Library(track.clone())),
+            );
+        } else {
+            ctx.submit_command(library::SAVE_TRACK.with(track.clone()));
+        }
+    });
+
+    Either::new(
+        |item: &NowPlaying, _| item.item.track().is_some(),
+        Either::new(
+            |item: &NowPlaying, _| item.library.saved_tracks.is_resolved(),
+            heart,
+            Either::new(
+                |item: &NowPlaying, _| item.library.saved_tracks.is_deferred(&()),
+                Spinner::new()
+                    .fix_size(16.0, 16.0)
+                    .center()
+                    .fix_size(34.0, 34.0),
+                icons::HEART
+                    .scale(theme::ICON_SIZE_SMALL)
+                    .center()
+                    .fix_size(34.0, 34.0)
+                    .on_left_click(|ctx, _, _, _| ctx.submit_command(library::LOAD_TRACKS)),
+            ),
+        ),
+        Empty,
+    )
+}
+
 fn playing_item_widget() -> impl Widget<NowPlaying> {
     let cover_art = now_playing_cover(theme::grid(7.0), 4.0);
 
@@ -126,9 +195,10 @@ fn playing_item_widget() -> impl Widget<NowPlaying> {
         )
         .lens(NowPlaying::item);
 
-    let open_origin = |ctx: &mut EventCtx, _: &druid::MouseEvent, origin: &mut PlaybackOrigin, _: &Env| {
-        ctx.submit_command(cmd::NAVIGATE.with(origin.to_nav()));
-    };
+    let open_origin =
+        |ctx: &mut EventCtx, _: &druid::MouseEvent, origin: &mut PlaybackOrigin, _: &Env| {
+            ctx.submit_command(cmd::NAVIGATE.with(origin.to_nav()));
+        };
     let origin = ViewSwitcher::new(
         |origin: &PlaybackOrigin, _| origin.clone(),
         move |origin, _, _| {
@@ -158,8 +228,10 @@ fn playing_item_widget() -> impl Widget<NowPlaying> {
 
     Flex::row()
         .with_child(cover_art)
+        .with_spacer(7.0)
+        .with_child(like_button())
         .with_flex_child(
-            Flex::row().with_spacer(theme::grid(2.0)).with_flex_child(
+            Flex::row().with_spacer(7.0).with_flex_child(
                 Flex::column()
                     .cross_axis_alignment(CrossAxisAlignment::Start)
                     .with_child(name)
@@ -179,47 +251,6 @@ fn playing_item_widget() -> impl Widget<NowPlaying> {
             ),
             1.0,
         )
-        .with_child(ViewSwitcher::new(
-            |now_playing: &NowPlaying, _| {
-                now_playing.item.track().is_some() && now_playing.library.saved_tracks.is_resolved()
-            },
-            |selector, _data, _env| match selector {
-                true => {
-                    // View is only show if now_playing's track isn't none
-                    ViewSwitcher::new(
-                        |now_playing: &NowPlaying, _| {
-                            now_playing
-                                .library
-                                .contains_track(now_playing.item.track().unwrap())
-                        },
-                        |selector: &bool, _, _| {
-                            match selector {
-                                true => &icons::CIRCLE_CHECK,
-                                false => &icons::CIRCLE_PLUS,
-                            }
-                            .scale(theme::ICON_SIZE_SMALL)
-                            .boxed()
-                        },
-                    )
-                    .on_left_click(|ctx, _, now_playing, _| {
-                        let track = now_playing.item.track().unwrap();
-                        if now_playing.library.contains_track(track) {
-                            ctx.submit_command(
-                                track_remove::ASK
-                                    .with(track_remove::TrackRemoval::Library(track.clone())),
-                            )
-                        } else {
-                            ctx.submit_command(library::SAVE_TRACK.with(track.clone()))
-                        }
-                    })
-                    .padding(theme::grid(1.0))
-                    .link()
-                    .rounded(6.0)
-                    .boxed()
-                }
-                false => Box::new(Flex::column()),
-            },
-        ))
         .padding(theme::grid(1.0))
 }
 
@@ -245,7 +276,7 @@ fn playback_origin_icon(origin: &PlaybackOrigin) -> &'static SvgIcon {
     match origin {
         PlaybackOrigin::Home => &icons::HOME,
         PlaybackOrigin::Library => &icons::HEART,
-        PlaybackOrigin::ArtistTracks(_) => &icons::ARTIST,
+        PlaybackOrigin::ArtistTracks(_) | PlaybackOrigin::ArtistTop(_) => &icons::ARTIST,
         PlaybackOrigin::Album { .. } => &icons::ALBUM,
         PlaybackOrigin::Playlist { .. } => &icons::PLAYLIST,
         PlaybackOrigin::Show { .. } => &icons::PODCAST,

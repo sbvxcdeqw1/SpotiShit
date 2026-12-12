@@ -255,6 +255,7 @@ fn root_widget() -> impl Widget<AppState> {
         .controller(taskbar::TaskbarControls::default());
 
     let shell = album::attach_play_counts_loader(ThemeScope::new(shell));
+    let shell = library::attach_tracks(shell);
     artist::attach_tracks_loader(search::attach(shell))
         .controller(SessionController)
         .controller(NavController)
@@ -275,10 +276,11 @@ fn root_widget() -> impl Widget<AppState> {
                             ctx.submit_command(lyrics::SHOW_LYRICS.with(track.clone()));
                         }
                     }
-                    if cfg!(windows) {
-                        if !new.canvas.contains(&track) && !new.canvas.is_deferred(&track) {
-                            ctx.submit_command(lyrics::LOAD_CANVAS.with(track));
-                        }
+                    if cfg!(windows)
+                        && !new.canvas.contains(&track)
+                        && !new.canvas.is_deferred(&track)
+                    {
+                        ctx.submit_command(lyrics::LOAD_CANVAS.with(track));
                     }
                 }
             }
@@ -478,11 +480,11 @@ fn volume_slider() -> impl Widget<AppState> {
                 .env_scope(|env, _| {
                     env.set(theme::BASIC_WIDGET_HEIGHT, 24.0);
                     let accent = env.get(theme::PLAYER_ACCENT);
-                    env.set(theme::FOREGROUND_LIGHT, accent.clone());
+                    env.set(theme::FOREGROUND_LIGHT, accent);
                     env.set(theme::FOREGROUND_DARK, accent);
                     let track = env.get(theme::PLAYER_TRACK);
-                    env.set(theme::BACKGROUND_LIGHT, track.clone());
-                    env.set(theme::BACKGROUND_DARK, track.clone());
+                    env.set(theme::BACKGROUND_LIGHT, track);
+                    env.set(theme::BACKGROUND_DARK, track);
                     env.set(theme::BORDER_DARK, track);
                 })
                 .with_cursor(Cursor::Pointer),

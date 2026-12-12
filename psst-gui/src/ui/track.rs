@@ -401,6 +401,7 @@ fn cover_widget(size: f64) -> impl Widget<Arc<Track>> {
             .as_ref()
             .and_then(|al| al.image(size, size).map(|image| image.url.clone()))
     })
+    .warm_nearby_rows()
     .fix_size(size, size)
 }
 

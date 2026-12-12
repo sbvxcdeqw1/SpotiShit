@@ -266,7 +266,7 @@ impl Widget<AppState> for Control {
             Some(icon) if active => icon,
             _ => &mut self.icon,
         };
-        icon.set_color(foreground.clone());
+        icon.set_color(foreground);
         ctx.with_save(|ctx| {
             ctx.transform(Affine::translate((center.x - 10.0, center.y - 10.0)));
             icon.paint(ctx, data, env);

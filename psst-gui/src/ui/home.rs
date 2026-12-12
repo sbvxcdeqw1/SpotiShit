@@ -283,7 +283,7 @@ fn card_scroller<T: Data>(cards: impl Widget<T> + 'static) -> impl Widget<T> {
         .horizontal()
         .env_scope(|env, _| {
             let color = env.get(theme::GREY_400);
-            env.set(theme::SCROLLBAR_COLOR, color.clone());
+            env.set(theme::SCROLLBAR_COLOR, color);
             env.set(theme::SCROLLBAR_BORDER_COLOR, color);
             env.set(theme::SCROLLBAR_WIDTH, 5.0);
             env.set(theme::SCROLLBAR_PAD, 3.0);

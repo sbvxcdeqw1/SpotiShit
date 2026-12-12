@@ -43,6 +43,7 @@ impl LocalItemRegistry {
             let id = registry.next_id;
             registry.next_id += 1;
             registry.id_to_path.insert(id, path.clone());
+            registry.path_to_id.insert(path, id);
             id
         })
     }
@@ -78,21 +79,25 @@ impl ItemId {
     }
 
     pub fn from_base16(id: &str, id_type: ItemIdType) -> Option<Self> {
+        if id.is_empty() {
+            return None;
+        }
         let mut n = 0_u128;
         for c in id.as_bytes() {
             let d = BASE16_DIGITS.iter().position(|e| e == c)? as u128;
-            n *= 16;
-            n += d;
+            n = n.checked_mul(16)?.checked_add(d)?;
         }
         Some(Self::new(n, id_type))
     }
 
     pub fn from_base62(id: &str, id_type: ItemIdType) -> Option<Self> {
+        if id.is_empty() {
+            return None;
+        }
         let mut n = 0_u128;
         for c in id.as_bytes() {
             let d = BASE62_DIGITS.iter().position(|e| e == c)? as u128;
-            n *= 62;
-            n += d;
+            n = n.checked_mul(62)?.checked_add(d)?;
         }
         Some(Self::new(n, id_type))
     }
@@ -118,7 +123,7 @@ impl ItemId {
         let b64 = self.to_base62();
         match self.id_type {
             ItemIdType::Track => Some(format!("spotify:track:{b64}")),
-            ItemIdType::Podcast => Some(format!("spotify:podcast:{b64}")),
+            ItemIdType::Podcast => Some(format!("spotify:episode:{b64}")),
             // TODO: support adding local files to playlists
             ItemIdType::LocalFile => None,
             ItemIdType::Unknown => None,
@@ -205,5 +210,25 @@ impl fmt::Debug for FileId {
 impl fmt::Display for FileId {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(&self.to_base16())
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+    #[test]
+    fn stable_local_id() {
+        let path = PathBuf::from("music/test.mp3");
+        let id = LocalItemRegistry::get_or_insert(path.clone());
+        assert_eq!(LocalItemRegistry::get_or_insert(path.clone()), id);
+        assert_eq!(LocalItemRegistry::get(id), Some(path));
+    }
+    #[test]
+    fn episode_round_trip_and_bad_ids() {
+        let episode = ItemId::new(u128::MAX, ItemIdType::Podcast);
+        assert_eq!(ItemId::from_uri(&episode.to_uri().unwrap()), Some(episode));
+        assert!(ItemId::from_uri("spotify:track:").is_none());
+        assert!(ItemId::from_base62(&"Z".repeat(22), ItemIdType::Track).is_none());
+        assert!(ItemId::from_base16(&"f".repeat(33), ItemIdType::Track).is_none());
     }
 }
