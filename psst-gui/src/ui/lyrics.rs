@@ -138,13 +138,11 @@ pub(super) fn sidebar_open(data: &AppState) -> bool {
 }
 
 pub(super) fn panel_available(data: &AppState) -> bool {
-    if matches!(data.nav, Nav::Preferences) {
-        #[cfg(windows)]
-        return data.preferences.active == crate::data::PreferencesTab::Resources;
-        #[cfg(not(windows))]
-        return false;
+    #[cfg(windows)]
+    if data.preferences.active == crate::data::PreferencesTab::Resources {
+        return true;
     }
-    true
+    !matches!(data.nav, Nav::Preferences)
 }
 
 pub(super) struct SidebarWidth<W> {
@@ -462,6 +460,7 @@ impl<W: Widget<AppState>> Widget<AppState> for SidebarScroll<W> {
     }
 }
 
+#[cfg(windows)]
 pub(super) fn canvas_source(data: &AppState) -> Option<&crate::data::CanvasSource> {
     match &data.canvas {
         Promise::Resolved { def, val } if Some(*def) == visible_track(data) => val.as_ref(),

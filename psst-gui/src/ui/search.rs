@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use druid::{
     widget::{
-        Button, Controller, CrossAxisAlignment, Either, Flex, Label, LabelText, List,
+        Controller, CrossAxisAlignment, Either, Flex, Label, LabelText, List,
         MainAxisAlignment, Scroll, TextBox,
     },
     Data, Env, Event, EventCtx, Insets, Lens, LensExt, Point, Rect, RenderContext, Selector,
@@ -71,7 +71,7 @@ pub fn toolbar_widget() -> impl Widget<AppState> {
         .with_child(input_widget().fix_width(196.0))
         .with_spacer(4.0)
         .with_child(
-            Button::new("Найти").on_click(|ctx, data: &mut AppState, _| {
+            druid::widget::Button::new("Найти").on_click(|ctx, data: &mut AppState, _| {
                 submit(ctx, &data.search.input);
             }),
         )
