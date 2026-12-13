@@ -1,4 +1,5 @@
 use druid::{
+    piet::{Text, TextLayout, TextLayoutBuilder},
     widget::{CrossAxisAlignment, Either, Flex, Label, LineBreaking, Spinner, ViewSwitcher},
     BoxConstraints, Cursor, Data, Env, Event, EventCtx, LayoutCtx, LensExt, LifeCycle,
     LifeCycleCtx, Menu, MenuItem, MouseButton, PaintCtx, Point, Rect, RenderContext, Size,
@@ -10,7 +11,7 @@ use crate::{
     controller::PlaybackController,
     data::{
         AppState, Episode, NowPlaying, Playable, PlayableMatcher, Playback, PlaybackOrigin,
-        PlaybackState, QueueBehavior, ShowLink, Track, TrackId,
+        PlaybackState, PromiseState, QueueBehavior, ShowLink, Track, TrackId,
     },
     webapi::WebApi,
     widget::{
@@ -46,9 +47,9 @@ pub fn panel_widget() -> impl Widget<AppState> {
         .with_child(
             Flex::row()
                 .must_fill_main_axis(true)
-                .with_child(time_label(false))
+                .with_child(PlaybackTime { total: false })
                 .with_flex_spacer(1.0)
-                .with_child(time_label(true))
+                .with_child(PlaybackTime { total: true })
                 .padding((SEEK_INSET, 0.0))
                 .fix_height(16.0)
                 .lens(AppState::playback),
@@ -89,7 +90,28 @@ pub fn panel_widget() -> impl Widget<AppState> {
 }
 
 fn like_button() -> impl Widget<NowPlaying> {
-    let heart = druid::widget::Painter::new(|ctx, item: &NowPlaying, env| {
+    ViewSwitcher::new(
+        |item: &NowPlaying, _| item.item.track().map(|_| item.library.saved_tracks.state()),
+        |state, _, _| match state {
+            None => Empty.boxed(),
+            Some(PromiseState::Resolved) => saved_track_button().boxed(),
+            Some(PromiseState::Deferred) => Spinner::new()
+                .fix_size(16.0, 16.0)
+                .center()
+                .fix_size(34.0, 34.0)
+                .boxed(),
+            Some(PromiseState::Empty | PromiseState::Rejected) => icons::HEART
+                .scale(theme::ICON_SIZE_SMALL)
+                .center()
+                .fix_size(34.0, 34.0)
+                .on_left_click(|ctx, _, _, _| ctx.submit_command(library::LOAD_TRACKS))
+                .boxed(),
+        },
+    )
+}
+
+fn saved_track_button() -> impl Widget<NowPlaying> {
+    druid::widget::Painter::new(|ctx, item: &NowPlaying, env| {
         let Some(track) = item.item.track() else {
             return;
         };
@@ -133,28 +155,7 @@ fn like_button() -> impl Widget<NowPlaying> {
         } else {
             ctx.submit_command(library::SAVE_TRACK.with(track.clone()));
         }
-    });
-
-    Either::new(
-        |item: &NowPlaying, _| item.item.track().is_some(),
-        Either::new(
-            |item: &NowPlaying, _| item.library.saved_tracks.is_resolved(),
-            heart,
-            Either::new(
-                |item: &NowPlaying, _| item.library.saved_tracks.is_deferred(&()),
-                Spinner::new()
-                    .fix_size(16.0, 16.0)
-                    .center()
-                    .fix_size(34.0, 34.0),
-                icons::HEART
-                    .scale(theme::ICON_SIZE_SMALL)
-                    .center()
-                    .fix_size(34.0, 34.0)
-                    .on_left_click(|ctx, _, _, _| ctx.submit_command(library::LOAD_TRACKS)),
-            ),
-        ),
-        Empty,
-    )
+    })
 }
 
 fn playing_item_widget() -> impl Widget<NowPlaying> {
@@ -394,25 +395,67 @@ fn faded_button_widget<T: Data>(svg: &SvgIcon) -> impl Widget<T> {
         .rounded(theme::BUTTON_BORDER_RADIUS)
 }
 
-fn time_label(total: bool) -> impl Widget<Playback> {
-    Label::dynamic(move |playback: &Playback, _| {
-        playback
+struct PlaybackTime {
+    total: bool,
+}
+
+impl PlaybackTime {
+    fn seconds(&self, playback: &Playback) -> Option<u64> {
+        let playing = playback
             .now_playing
             .as_ref()
-            .filter(|_| !playback.dj_speaking)
-            .map(|playing| {
-                let time = if total {
-                    playback.duration()
-                } else {
-                    playback.seek_preview.unwrap_or(playing.progress)
-                };
-                utils::as_minutes_and_seconds(time)
-            })
-            .unwrap_or_default()
-    })
-    .with_font(theme::UI_FONT_MONO)
-    .with_text_size(theme::TEXT_SIZE_SMALL)
-    .with_text_color(theme::PLACEHOLDER_COLOR)
+            .filter(|_| !playback.dj_speaking)?;
+        let time = if self.total {
+            playback.duration()
+        } else {
+            playback.seek_preview.unwrap_or(playing.progress)
+        };
+        Some(time.as_secs())
+    }
+}
+
+impl Widget<Playback> for PlaybackTime {
+    fn event(&mut self, _: &mut EventCtx, _: &Event, _: &mut Playback, _: &Env) {}
+
+    fn lifecycle(&mut self, _: &mut LifeCycleCtx, _: &LifeCycle, _: &Playback, _: &Env) {}
+
+    fn update(&mut self, ctx: &mut UpdateCtx, old: &Playback, data: &Playback, _: &Env) {
+        if self.seconds(old) != self.seconds(data) || ctx.env_changed() {
+            ctx.request_paint();
+        }
+    }
+
+    fn layout(&mut self, _: &mut LayoutCtx, bc: &BoxConstraints, _: &Playback, _: &Env) -> Size {
+        bc.constrain(Size::new(72.0, 16.0))
+    }
+
+    fn paint(&mut self, ctx: &mut PaintCtx, data: &Playback, env: &Env) {
+        let Some(seconds) = self.seconds(data) else {
+            return;
+        };
+        let font = env.get(theme::UI_FONT_MONO);
+        let Ok(text) = ctx
+            .text()
+            .new_text_layout(utils::as_minutes_and_seconds(
+                std::time::Duration::from_secs(seconds),
+            ))
+            .font(font.family, env.get(theme::TEXT_SIZE_SMALL))
+            .text_color(env.get(theme::PLACEHOLDER_COLOR))
+            .build()
+        else {
+            return;
+        };
+        let size = ctx.size();
+        let x = if self.total {
+            size.width - text.size().width - 2.0
+        } else {
+            2.0
+        };
+        ctx.draw_text(
+            &text,
+            Point::new(x, (size.height - text.size().height) / 2.0),
+        );
+    }
 }
 
 struct BarLayout<T, I, P, V> {
@@ -518,6 +561,22 @@ impl SeekBar {
     fn fraction(x: f64, width: f64) -> f64 {
         ((x - SEEK_INSET) / (width - 2.0 * SEEK_INSET).max(1.0)).clamp(0.0, 1.0)
     }
+
+    fn marker(playback: &Playback, width: f64) -> Option<f64> {
+        let playing = playback
+            .now_playing
+            .as_ref()
+            .filter(|_| !playback.dj_speaking)?;
+        let duration = playback.duration().as_secs_f64();
+        let position = playback
+            .seek_preview
+            .unwrap_or(playing.progress)
+            .as_secs_f64();
+        (duration > 0.0).then(|| {
+            let rail_width = (width - 2.0 * SEEK_INSET).max(0.0);
+            SEEK_INSET + rail_width * (position / duration).clamp(0.0, 1.0)
+        })
+    }
 }
 
 impl Widget<Playback> for SeekBar {
@@ -568,14 +627,27 @@ impl Widget<Playback> for SeekBar {
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx, old: &Playback, data: &Playback, _: &Env) {
-        if old.state != data.state
-            || old.dj_speaking != data.dj_speaking
-            || !old.now_playing.same(&data.now_playing)
-            || old.engine_duration != data.engine_duration
-            || old.seek_preview != data.seek_preview
-            || ctx.env_changed()
-        {
+        if ctx.env_changed() || old.seek_preview.is_some() != data.seek_preview.is_some() {
             ctx.request_paint();
+            return;
+        }
+        let size = ctx.size();
+        match (
+            Self::marker(old, size.width),
+            Self::marker(data, size.width),
+        ) {
+            (Some(old), Some(new)) if old != new => {
+                // Include the end caps and the thumb at both positions.
+                let center = size.height / 2.0;
+                ctx.request_paint_rect(Rect::new(
+                    old.min(new) - 8.0,
+                    center - 8.0,
+                    old.max(new) + 8.0,
+                    center + 8.0,
+                ));
+            }
+            (Some(_), None) | (None, Some(_)) => ctx.request_paint(),
+            _ => {}
         }
     }
 
@@ -587,20 +659,14 @@ impl Widget<Playback> for SeekBar {
         let bounds = ctx.size();
         let width = (bounds.width - 2.0 * SEEK_INSET).max(0.0);
         let y = bounds.height / 2.0;
-        let fraction = (|| {
-            let item = data.now_playing.as_ref()?;
-            let duration = data.duration().as_secs_f64();
-            let position = data.seek_preview.unwrap_or(item.progress).as_secs_f64();
-            (duration > 0.0).then(|| (position / duration).clamp(0.0, 1.0))
-        })();
         let rail = Rect::from_origin_size((SEEK_INSET, y - 3.0), (width, 6.0));
         ctx.fill(rail.to_rounded_rect(3.0), &env.get(theme::GREY_500));
-        if let Some(fraction) = fraction.filter(|_| !data.dj_speaking) {
-            let elapsed = Rect::new(rail.x0, rail.y0, rail.x0 + width * fraction, rail.y1);
+        if let Some(marker) = Self::marker(data, bounds.width) {
+            let elapsed = Rect::new(rail.x0, rail.y0, marker, rail.y1);
             let fill = env.get(theme::PLAYER_ACCENT);
             ctx.fill(elapsed.to_rounded_rect(3.0), &fill);
             if ctx.is_hot() || data.seek_preview.is_some() {
-                let thumb = druid::kurbo::Circle::new((SEEK_INSET + elapsed.width(), y), 6.0);
+                let thumb = druid::kurbo::Circle::new((marker, y), 6.0);
                 ctx.fill(thumb, &fill);
             }
         }

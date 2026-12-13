@@ -14,7 +14,9 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-        WindowsAndMessaging::{PostMessageW as PostWindowMessage, WM_APP, WM_NCDESTROY},
+        WindowsAndMessaging::{
+            IsIconic, IsWindowVisible, PostMessageW as PostWindowMessage, WM_APP, WM_NCDESTROY,
+        },
     },
 };
 
@@ -298,6 +300,15 @@ impl<W: Widget<AppState>> Controller<AppState, W> for RememberWindow {
             child.event(ctx, event, data, env);
             return;
         };
+        // Druid ignores the zero-size notification Windows sends on minimize.
+        // The existing placement timer also detects taskbar and keyboard minimize.
+        if matches!(event, Event::WindowSize(_))
+            || matches!(event, Event::Timer(timer) if Some(*timer) == self.timer)
+        {
+            let hwnd = HWND(window.hwnd);
+            data.window_visible =
+                unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+        }
         match event {
             Event::WindowSize(size) => data.window_viewport = *size,
             Event::WindowConnected => {

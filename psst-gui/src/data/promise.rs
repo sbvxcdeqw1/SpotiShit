@@ -11,7 +11,7 @@ pub enum Promise<T: Data, D: Data = (), E: Data = Error> {
     Rejected { def: D, err: E },
 }
 
-#[derive(Eq, PartialEq, Debug)]
+#[derive(Clone, Copy, Data, Eq, PartialEq, Debug)]
 pub enum PromiseState {
     Empty,
     Deferred,
@@ -103,5 +103,3 @@ impl<D: Data + Default, T: Data, E: Data> Promise<T, D, E> {
         *self = Self::Deferred { def: D::default() };
     }
 }
-
-

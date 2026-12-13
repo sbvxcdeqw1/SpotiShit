@@ -126,6 +126,10 @@ fn current_track(data: &AppState) -> Option<TrackId> {
 }
 
 pub fn visible_track(data: &AppState) -> Option<TrackId> {
+    #[cfg(windows)]
+    if !data.window_visible {
+        return None;
+    }
     if sidebar_open(data) || matches!(data.nav, Nav::Lyrics) {
         current_track(data)
     } else {
@@ -486,6 +490,10 @@ fn track_media_widget(viewport_height: Option<Rc<Cell<f64>>>) -> impl Widget<App
     };
     ViewSwitcher::new(
         move |data: &AppState, _| {
+            #[cfg(windows)]
+            if !data.window_visible {
+                return false;
+            }
             if in_sidebar {
                 sidebar_open(data)
             } else {

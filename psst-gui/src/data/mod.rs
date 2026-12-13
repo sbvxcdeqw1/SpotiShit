@@ -111,6 +111,8 @@ pub struct AppState {
     pub canvas_expanded: bool,
     #[cfg(windows)]
     pub window_viewport: druid::Size,
+    #[cfg(windows)]
+    pub window_visible: bool,
     pub follow_lyrics: bool,
     pub lyrics: Promise<Arc<Vec<LyricLine>>, TrackId>,
     pub credits: Option<TrackCredits>,
@@ -211,6 +213,8 @@ impl AppState {
             canvas_expanded: false,
             #[cfg(windows)]
             window_viewport: druid::Size::ZERO,
+            #[cfg(windows)]
+            window_visible: true,
             follow_lyrics: true,
             lyrics: Promise::Empty,
             credits: None,

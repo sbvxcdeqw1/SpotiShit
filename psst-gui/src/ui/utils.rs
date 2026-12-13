@@ -3,7 +3,7 @@ use std::{f64::consts::PI, time::Duration};
 use druid::{
     kurbo::Circle,
     widget::{prelude::*, CrossAxisAlignment, Flex, Label, SizedBox},
-    Data, Point, Vec2, Widget, WidgetExt, WidgetPod,
+    Data, Point, TimerToken, Vec2, Widget, WidgetExt, WidgetPod,
 };
 use time_humanize::HumanTime;
 
@@ -12,31 +12,37 @@ use crate::{data::WithCtx, error::Error, widget::icons};
 use super::theme;
 
 struct Spinner {
-    t: f64,
+    active_dot: u8,
+    timer: TimerToken,
 }
 
 impl Spinner {
+    const STEP: Duration = Duration::from_millis(167);
+
     pub fn new() -> Self {
-        Self { t: 0.0 }
+        Self {
+            active_dot: 6,
+            timer: TimerToken::INVALID,
+        }
     }
 }
 
 impl<T: Data> Widget<T> for Spinner {
     fn event(&mut self, ctx: &mut EventCtx, event: &Event, _data: &mut T, _env: &Env) {
-        if let Event::AnimFrame(interval) = event {
-            self.t += (*interval as f64) * 1e-9;
-            if self.t >= 1.0 {
-                self.t = 0.0;
-            }
-            ctx.request_anim_frame();
+        if matches!(event, Event::Timer(token) if *token == self.timer) {
+            self.active_dot = if self.active_dot == 1 {
+                6
+            } else {
+                self.active_dot - 1
+            };
+            self.timer = ctx.request_timer(Self::STEP);
             ctx.request_paint();
         }
     }
 
     fn lifecycle(&mut self, ctx: &mut LifeCycleCtx, event: &LifeCycle, _data: &T, _env: &Env) {
         if let LifeCycle::WidgetAdded = event {
-            ctx.request_anim_frame();
-            ctx.request_paint();
+            self.timer = ctx.request_timer(Self::STEP);
         }
     }
 
@@ -56,13 +62,12 @@ impl<T: Data> Widget<T> for Spinner {
         let center = ctx.size().to_rect().center();
         let c0 = env.get(theme::GREY_500);
         let c1 = env.get(theme::GREY_400);
-        let active = 7 - (1 + (6.0 * self.t).floor() as i32);
         for i in 1..=6 {
             let step = f64::from(i);
             let angle = Vec2::from_angle((step / 6.0) * -2.0 * PI);
             let dot_center = center + angle * theme::grid(2.0);
             let dot = Circle::new(dot_center, theme::grid(0.8));
-            if i == active {
+            if i == self.active_dot {
                 ctx.fill(dot, &c1);
             } else {
                 ctx.fill(dot, &c0);
