@@ -23,6 +23,7 @@ use serde::Deserialize;
 use crate::{
     data::{AlbumLink, ArtistLink, Config, Image, Track, TrackId},
     error::Error,
+    webapi::WebApi,
     widget::remote_image,
 };
 
@@ -43,6 +44,7 @@ pub enum Request {
     Play {
         uri: String,
         context: Option<String>,
+        sequence: Vec<String>,
         position_ms: Option<u64>,
         volume: u8,
     },
@@ -1080,6 +1082,7 @@ fn run(
             Ok(Request::Play {
                 uri,
                 context,
+                sequence,
                 position_ms,
                 volume,
             }) => {
@@ -1094,11 +1097,29 @@ fn run(
                         ItemIdType::Track,
                     )
                     .ok_or_else(|| Error::WebApi("Invalid Spotify track URI.".into()))?;
-                    installation.control(
-                        current_port,
-                        &["play".into(), context.as_ref().unwrap_or(&uri).clone()],
-                        false,
-                    )?;
+                    // Send the selection to the already active local device so it
+                    // can buffer its own next track. Restricted devices can still
+                    // use the local single-track command.
+                    let mut position_ms = position_ms;
+                    let started_sequence = sequence.len() > 1
+                        && installation
+                            .snapshot(current_port)
+                            .is_ok_and(|state| state.is_active)
+                        && WebApi::global()
+                            .play_soloist_sequence(&sequence, position_ms)
+                            .unwrap_or_else(|error| {
+                                log::debug!("Could not start the Soloist sequence: {error}");
+                                false
+                            });
+                    if started_sequence {
+                        position_ms = None;
+                    } else {
+                        installation.control(
+                            current_port,
+                            &["play".into(), context.as_ref().unwrap_or(&uri).clone()],
+                            false,
+                        )?;
+                    }
                     pending = Some(Pending {
                         target: PlayTarget::Track(track, context),
                         position_ms,

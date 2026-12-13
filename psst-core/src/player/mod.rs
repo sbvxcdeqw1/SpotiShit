@@ -264,7 +264,9 @@ impl Player {
     fn handle_end_of_track(&mut self) {
         self.queue.skip_to_following();
         if let Some(&item) = self.queue.get_current() {
-            self.load_and_play(item);
+            // EndOfTrack is sent when the last samples reach the output
+            // callback. Keep the stream running so the device can play them.
+            self.load_for_playback(item);
         } else {
             self.stop();
         }
@@ -283,7 +285,10 @@ impl Player {
         // Make sure to stop the sink, so any current audio source is cleared and the
         // playback stopped.
         self.audio_output_sink.stop();
+        self.load_for_playback(item);
+    }
 
+    fn load_for_playback(&mut self, item: PlaybackItem) {
         // Check if the item is already in the preloader state.
         let request = match mem::replace(&mut self.preload, PreloadState::None) {
             PreloadState::Preloaded {

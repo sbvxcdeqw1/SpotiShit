@@ -38,6 +38,26 @@ use crate::{
 
 const LOCAL_PLAYER_READY: Selector<Result<Sender<PlayerEvent>, String>> =
     Selector::new("app.local-player-ready");
+const SOLOIST_SEQUENCE_SIZE: usize = 50;
+
+fn soloist_sequence(data: &AppState, from: usize, first: ItemId) -> Vec<String> {
+    let mut tracks = data
+        .playback
+        .queue
+        .iter()
+        .skip(from)
+        .filter(|entry| !data.common_ctx.is_unplayable(&entry.item))
+        .map(|entry| entry.item.track().filter(|track| !track.is_local));
+    if tracks.next().flatten().map(|track| track.id.0) != Some(first) {
+        return Vec::new();
+    }
+    first
+        .to_uri()
+        .into_iter()
+        .chain(tracks.map_while(|track| track?.id.0.to_uri()))
+        .take(SOLOIST_SEQUENCE_SIZE)
+        .collect()
+}
 
 pub struct PlaybackController {
     sender: Option<Sender<PlayerEvent>>,
@@ -426,6 +446,7 @@ impl PlaybackController {
         entry: QueueEntry,
         position: Option<Duration>,
         context: Option<String>,
+        ordered_from: Option<usize>,
     ) -> bool {
         let id = entry.item.id();
         let (Some(worker), ItemIdType::Track, Some(uri)) = (&self.soloist, id.id_type, id.to_uri())
@@ -433,10 +454,15 @@ impl PlaybackController {
             return false;
         };
         let volume = (data.playback.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+        let sequence = ordered_from
+            .filter(|_| context.is_none())
+            .map(|from| soloist_sequence(data, from, id))
+            .unwrap_or_default();
         if worker
             .send(Request::Play {
                 uri,
                 context: context.clone(),
+                sequence,
                 position_ms: position.map(|pos| pos.as_millis() as u64),
                 volume,
             })
@@ -624,7 +650,7 @@ impl PlaybackController {
         let Some(entry) = data.playback.queue.get(position).cloned() else {
             return false;
         };
-        if self.start_soloist_track(data, entry, None, None) {
+        if self.start_soloist_track(data, entry, None, None, Some(position)) {
             self.ordered_position = Some(position);
             return true;
         }
@@ -744,6 +770,7 @@ impl PlaybackController {
                     entry,
                     (!progress.is_zero()).then_some(progress),
                     None,
+                    self.ordered_position,
                 ) {
                     return true;
                 }
@@ -1187,7 +1214,7 @@ where
                 }
                 if !data
                     .queued_entry(*id)
-                    .is_some_and(|entry| self.start_soloist_track(data, entry, None, None))
+                    .is_some_and(|entry| self.start_soloist_track(data, entry, None, None, None))
                 {
                     data.error_alert("Spotify refused the audio key. Configure Spotify Soloist to play this track.");
                 }
@@ -1237,7 +1264,9 @@ where
                         .as_ref()
                         .is_some_and(|playing| playing.item.id() == item.id());
                 let origin = payload.origin.for_list(&data.nav);
-                let ordered = origin.is_ordered_list();
+                let ordered = origin.is_ordered_list()
+                    || (matches!(&origin, PlaybackOrigin::Playlist(_))
+                        && data.playback.queue_behavior == QueueBehavior::Sequential);
                 let select_ordered_context = ordered
                     && (self.ordered_position != Some(payload.position)
                         || self.restored
@@ -1321,7 +1350,15 @@ where
                     .queue
                     .get(payload.position)
                     .cloned()
-                    .is_some_and(|entry| self.start_soloist_track(data, entry, None, context))
+                    .is_some_and(|entry| {
+                        self.start_soloist_track(
+                            data,
+                            entry,
+                            None,
+                            context,
+                            ordered.then_some(payload.position),
+                        )
+                    })
                 {
                     if ordered {
                         self.ordered_position = Some(payload.position);
@@ -1560,6 +1597,13 @@ fn next_song_uses_the_selected_list_even_after_navigation() {
             })
             .collect();
         data.nav = Nav::Preferences;
+        let first = data.playback.queue[1].item.id();
+        let last = data.playback.queue[2].item.id();
+        assert_eq!(
+            soloist_sequence(&data, 1, first),
+            vec![first.to_uri().unwrap(), last.to_uri().unwrap()]
+        );
+        assert!(soloist_sequence(&data, 0, first).is_empty());
         controller.ordered_position = Some(0);
         assert_eq!(controller.next_ordered_position(&data), Some(1));
         controller.ordered_position = Some(1);

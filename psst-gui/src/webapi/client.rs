@@ -801,6 +801,49 @@ impl WebApi {
 
 /// User endpoints.
 impl WebApi {
+    pub(crate) fn play_soloist_sequence(
+        &self,
+        uris: &[String],
+        position_ms: Option<u64>,
+    ) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct Device {
+            id: Option<String>,
+            name: String,
+            is_active: bool,
+            is_restricted: bool,
+        }
+
+        #[derive(Deserialize)]
+        struct Devices {
+            devices: Vec<Device>,
+        }
+
+        let response = self.request(&RequestBuilder::new(
+            "v1/me/player/devices",
+            Method::Get,
+            None,
+        ))?;
+        if !response.status().is_success() {
+            return Ok(false);
+        }
+        let devices: Devices = response.into_body().read_json()?;
+        let mut candidates = devices.devices.into_iter().filter(|device| {
+            device.name == "SpotiShit" && device.is_active && !device.is_restricted
+        });
+        let Some(device_id) = candidates.next().and_then(|device| device.id) else {
+            return Ok(false);
+        };
+        if candidates.next().is_some() {
+            return Ok(false);
+        }
+
+        let body = json!({ "uris": uris, "position_ms": position_ms.unwrap_or(0) });
+        let request = RequestBuilder::new("v1/me/player/play", Method::Put, Some(body))
+            .query("device_id", urlencoding::encode(&device_id));
+        Ok(self.request(&request)?.status().is_success())
+    }
+
     // https://developer.spotify.com/documentation/web-api/reference/get-users-profile
     pub fn get_user_profile(&self) -> Result<UserProfile, Error> {
         let result = self.load(&RequestBuilder::new("v1/me".to_string(), Method::Get, None))?;
