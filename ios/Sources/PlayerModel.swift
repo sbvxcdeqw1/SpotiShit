@@ -32,7 +32,7 @@ final class PlayerModel: ObservableObject {
     private var failureObserver: NSObjectProtocol?
     private var timeObserver: Any?
     private var coverTask: Task<Void, Never>?
-    private weak var observedItem: AVPlayerItem?
+    private var observedItem: AVPlayerItem?
 
     private init() {
         let index = documents.appendingPathComponent("tracks.json")

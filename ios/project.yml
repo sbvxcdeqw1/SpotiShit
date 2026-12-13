@@ -8,21 +8,9 @@ targets:
     type: application
     platform: iOS
     sources: [Sources]
-    info:
-      path: Info.plist
-      properties:
-        CFBundleDisplayName: SpotiShit
-        UILaunchScreen: {}
-        UIBackgroundModes: [audio]
-        UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: true
-          UISceneConfigurations:
-            CPTemplateApplicationSceneSessionRoleApplication:
-              - UISceneConfigurationName: CarPlay
-                UISceneClassName: CPTemplateApplicationScene
-                UISceneDelegateClassName: "$(PRODUCT_MODULE_NAME).CarPlaySceneDelegate"
     settings:
       base:
+        INFOPLIST_FILE: Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: io.github.sbvxcdeqw1.spotishit
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"

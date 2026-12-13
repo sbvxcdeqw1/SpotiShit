@@ -10,6 +10,6 @@
 
 GitHub Actions публикует неподписанный `SpotiShit-iOS-unsigned.ipa` в артефактах задачи **Build iPhone prototype**. Этот файл требует подписи для установки. Отдельная задача проверяет совместимость существующего Rust-движка с целевой платформой iOS. Она пока не подключает Rust к Swift-плееру.
 
-На Mac с Xcode и XcodeGen выполните `xcodegen generate --spec ios/project.yml` в корне репозитория и откройте `ios/SpotiShit.xcodeproj`. Выберите свою команду разработчика и bundle ID.
+На Mac с Xcode можно собрать такой же неподписанный IPA командой `bash ios/build-ipa.sh`. Для сборки с подписью откройте проект в Xcode. Сгенерируйте его с помощью XcodeGen командой `cd ios && xcodegen generate`, затем выберите команду разработчика и bundle ID.
 
 Для проверки CarPlay на реальном автомобиле добавьте `ios/CarPlay.entitlements` в настройку **Code Signing Entitlements** и подпишите приложение профилем, в котором Apple одобрила `com.apple.developer.carplay-audio` для этого bundle ID. [Документация Apple по CarPlay](https://developer.apple.com/carplay/)
