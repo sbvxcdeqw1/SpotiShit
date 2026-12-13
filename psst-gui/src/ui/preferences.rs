@@ -24,16 +24,31 @@ use psst_core::{connection::Credentials, lastfm, oauth, session::SessionConfig};
 use super::{icons::SvgIcon, theme};
 
 const CLEAR_CACHE: Selector = Selector::new("app.preferences.clear-cache");
-pub const CHANGE_VLESS: Selector<Option<String>> = Selector::new("app.preferences.change-vless");
+const SPOTIFY_DASHBOARD: &str = "https://developer.spotify.com/dashboard";
+const SPOTIFY_REDIRECT_URI: &str = "http://127.0.0.1:8888/login";
+pub const CHANGE_VLESS: Selector<VlessAction> = Selector::new("app.preferences.change-vless");
 
-pub fn change_vless(link: Option<String>) -> Result<String, String> {
+#[derive(Clone, PartialEq)]
+pub enum VlessAction {
     #[cfg(windows)]
-    return crate::vless::change_profile(link);
-    #[cfg(not(windows))]
-    {
-        let _ = link;
-        Err("VLESS доступен в Windows.".into())
+    Enable(String),
+    #[cfg(windows)]
+    Disable,
+    #[cfg(windows)]
+    Reapply,
+}
+
+impl Data for VlessAction {
+    fn same(&self, other: &Self) -> bool {
+        self == other
     }
+}
+
+pub fn change_vless(action: VlessAction) -> Result<String, String> {
+    #[cfg(windows)]
+    return crate::vless::change_profile(action);
+    #[cfg(not(windows))]
+    match action {}
 }
 
 // Helper function for creating a labeled input row
@@ -67,19 +82,17 @@ pub fn account_setup_widget() -> impl Widget<AppState> {
         .cross_axis_alignment(CrossAxisAlignment::Start)
         .with_spacer(theme::grid(2.0))
         .with_child(
-            Label::new("Please insert your Spotify Premium credentials.")
+            Label::new("Войдите в аккаунт Spotify Premium.")
                 .with_font(theme::UI_FONT_MEDIUM)
                 .with_line_break_mode(LineBreaking::WordWrap),
         )
         .with_spacer(theme::grid(2.0))
         .with_child(
-            Label::new(
-                "Psst connects only to the official servers, and does not store your password.",
-            )
-            .with_text_color(theme::PLACEHOLDER_COLOR)
-            .with_line_break_mode(LineBreaking::WordWrap),
+            Label::new("Подтверждение входа откроется в браузере.")
+                .with_text_color(theme::PLACEHOLDER_COLOR)
+                .with_line_break_mode(LineBreaking::WordWrap),
         )
-        .with_spacer(theme::grid(6.0))
+        .with_spacer(theme::grid(3.0))
         .with_child(account_tab_widget(AccountTab::FirstSetup).expand_width())
         .padding(theme::grid(4.0))
 }
@@ -230,7 +243,9 @@ fn general_tab_widget() -> impl Widget<AppState> {
                                 if let Some(link) = clipboard.filter(|value| {
                                     value.len() <= 8192 && value.trim().starts_with("vless://")
                                 }) {
-                                    ctx.submit_command(CHANGE_VLESS.with(Some(link)));
+                                    ctx.submit_command(
+                                        CHANGE_VLESS.with(VlessAction::Enable(link)),
+                                    );
                                 } else {
                                     data.preferences.vless_status =
                                         Some("Скопируйте ссылку vless:// в буфер обмена.".into());
@@ -241,11 +256,23 @@ fn general_tab_widget() -> impl Widget<AppState> {
                     .with_default_spacer()
                     .with_child(
                         Button::new("Отключить VLESS")
-                            .on_click(|ctx, _, _| ctx.submit_command(CHANGE_VLESS.with(None)))
+                            .on_click(|ctx, _, _| {
+                                ctx.submit_command(CHANGE_VLESS.with(VlessAction::Disable));
+                            })
                             .disabled_if(|data: &AppState, _| {
                                 data.preferences.vless_pending || !crate::vless::enabled()
                             }),
                     ),
+            )
+            .with_spacer(theme::grid(1.0))
+            .with_child(
+                Button::new("Восстановить маршрут VLESS")
+                    .on_click(|ctx, _, _| {
+                        ctx.submit_command(CHANGE_VLESS.with(VlessAction::Reapply));
+                    })
+                    .disabled_if(|data: &AppState, _| {
+                        data.preferences.vless_pending || !crate::vless::enabled()
+                    }),
             )
             .with_spacer(theme::grid(1.0))
             .with_child(
@@ -441,13 +468,28 @@ fn account_tab_widget(tab: AccountTab) -> impl Widget<AppState> {
                         Label::new("Client ID приложения Spotify").with_font(theme::UI_FONT_MEDIUM),
                     )
                     .with_spacer(theme::grid(1.0))
+                    .with_child(Button::new("Открыть Spotify Developer Dashboard").on_click(
+                        |_, data: &mut AppState, _| {
+                            if open::that(SPOTIFY_DASHBOARD).is_err() {
+                                data.error_alert("Не удалось открыть Spotify Dashboard.");
+                            }
+                        },
+                    ))
+                    .with_spacer(theme::grid(1.0))
                     .with_child(
-                        Label::new(
-                            "Register at developer.spotify.com/dashboard and create an app. \
-                             Set the redirect URI to http://127.0.0.1:8888/login",
-                        )
-                        .with_text_color(theme::PLACEHOLDER_COLOR)
-                        .with_line_break_mode(LineBreaking::WordWrap),
+                        Label::new("Создайте приложение с Web API и добавьте адрес возврата.")
+                            .with_text_color(theme::PLACEHOLDER_COLOR)
+                            .with_line_break_mode(LineBreaking::WordWrap),
+                    )
+                    .with_spacer(theme::grid(0.5))
+                    .with_child(
+                        Button::new(format!("Скопировать {SPOTIFY_REDIRECT_URI}")).on_click(
+                            |_, _data: &mut AppState, _| {
+                                druid::Application::global()
+                                    .clipboard()
+                                    .put_string(SPOTIFY_REDIRECT_URI);
+                            },
+                        ),
                     )
                     .with_spacer(theme::grid(1.0))
                     .with_child(

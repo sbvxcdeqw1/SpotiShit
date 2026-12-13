@@ -1,4 +1,4 @@
-param([switch]$Background, [string]$OwnerJob)
+param([switch]$Background, [string]$OwnerJob, [switch]$SkipKeyPage)
 $ErrorActionPreference = 'Stop'
 $soloist = Join-Path $PSScriptRoot 'soloist\soloist.exe'
 if (-not (Test-Path -LiteralPath $soloist -PathType Leaf)) {
@@ -52,7 +52,7 @@ if (Test-Path -LiteralPath $keyPath) {
     finally { [Array]::Clear($bytes, 0, $bytes.Length) }
 } else {
     if ($Background) { throw 'Spotify Soloist has not been configured.' }
-    Start-Process 'https://developer.spotify.com/dashboard/soloist'
+    if (-not $SkipKeyPage) { Start-Process 'https://developer.spotify.com/dashboard/soloist' }
     $key = Read-Host 'Paste your Spotify Soloist API Key here (hidden)' -AsSecureString
     if ($key.Length -eq 0) { throw 'A Spotify Soloist API key is required.' }
     $buffer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($key)

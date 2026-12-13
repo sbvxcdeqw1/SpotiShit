@@ -4,7 +4,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use crate::data::Config;
+use crate::{data::Config, ui::preferences::VlessAction};
 
 const SOCKS: &str = "socks5://127.0.0.1:31367";
 
@@ -56,9 +56,13 @@ pub fn open_editor() -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-pub fn change_profile(link: Option<String>) -> Result<String, String> {
-    let enabled = link.is_some();
-    let mut command = helper(if enabled { "Enable" } else { "Disable" })?;
+pub fn change_profile(action: VlessAction) -> Result<String, String> {
+    let (mode, link, message) = match action {
+        VlessAction::Enable(link) => ("Enable", Some(link), "VLESS включён"),
+        VlessAction::Disable => ("Disable", None, "VLESS отключён"),
+        VlessAction::Reapply => ("Reapply", None, "Маршрут VLESS восстановлен"),
+    };
+    let mut command = helper(mode)?;
     let diagnostics = capture_errors(&mut command).map_err(|error| error.to_string())?;
     let mut process = command
         .stdin(Stdio::piped())
@@ -81,11 +85,7 @@ pub fn change_profile(link: Option<String>) -> Result<String, String> {
         ));
     }
     written.map_err(|error| error.to_string())?;
-    Ok(if enabled {
-        "VLESS включён. Перезапустите SpotiShit для подключения.".into()
-    } else {
-        "VLESS отключён. Перезапустите SpotiShit для подключения.".into()
-    })
+    Ok(format!("{message}. Перезапустите SpotiShit."))
 }
 
 pub fn enabled() -> bool {

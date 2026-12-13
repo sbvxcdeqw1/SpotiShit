@@ -14,14 +14,15 @@ SpotiShit — открытый форк [Psst](https://github.com/jpochyla/psst)
 
 Soloist нужен для Spotify DJ и для треков, которым Spotify отклоняет аудиоключ при обычном воспроизведении. Если в приложении появилось сообщение `Spotify refused the audio key. Configure Spotify Soloist to play this track.`, выполните первую привязку:
 
-1. Скачайте [Spotify Soloist для Windows x64](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates) и распакуйте архив.
-2. В меню **Пуск → SpotiShit** откройте **«Настроить Spotify Soloist»** и выберите распакованный `soloist.exe`. Установщик SpotiShit добавляет ярлык настройки.
-3. Создайте личный [ключ Spotify Soloist](https://developer.spotify.com/dashboard/soloist) в аккаунте Premium и введите его в консоли настройки. Это отдельный ключ Soloist. Мастер сохраняет его в зашифрованном виде для текущего пользователя Windows. Держите ключ в секрете.
-4. Оставьте окно настройки открытым. В официальном приложении Spotify на той же локальной сети откройте список устройств Spotify Connect и выберите **SpotiShit**. После привязки запустите трек в SpotiShit. При следующих запусках SpotiShit использует сохранённую привязку.
+1. В меню **Пуск → SpotiShit** откройте **«Настроить Spotify Soloist»**. Начиная с версии 1.0.7 мастер сам скачает и распакует Soloist с сервера Spotify. Если загрузка не удалась, можно скачать [Spotify Soloist для Windows x64](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates), распаковать архив и выбрать `soloist.exe` в мастере.
+2. Нажмите **«Создать ключ Soloist»** и создайте личный ключ в аккаунте Premium. Нажмите **«Ввести ключ»** в мастере и вставьте ключ в консоль. Мастер сохраняет его в зашифрованном виде для текущего пользователя Windows. Держите ключ в секрете.
+3. Оставьте окно настройки открытым. В официальном приложении Spotify на той же локальной сети откройте список устройств Spotify Connect и выберите **SpotiShit**. После привязки запустите трек в SpotiShit. При следующих запусках SpotiShit использует сохранённую привязку.
 
 ### VLESS
 
 Для VLESS установите [ProxiFyre](https://github.com/wiresock/ProxiFyre) по его инструкции и запустите службу **ProxiFyreService**. Xray уже входит в установщик SpotiShit. В **Настройки → Основные → Сеть** скопируйте свою ссылку `vless://` и нажмите **«Вставить ссылку VLESS и включить»**. Приложение проверит соединение со Spotify через прокси. На другом ПК или под другим пользователем Windows профиль нужно настроить заново.
+
+Если профиль уже сохранён, при запуске установленный SpotiShit 1.0.7 предложит восстановить маршрут через запрос прав Windows, если правило ProxiFyre сломалось. Можно также нажать **«Восстановить маршрут VLESS»** в настройках и перезапустить SpotiShit. Повторно вводить ссылку не требуется.
 
 ## Возможности
 

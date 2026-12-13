@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('Edit','Start','Restart','Enable','Disable','RouteOn','RouteOff','Test')]
+    [ValidateSet('Edit','Start','Restart','Enable','Disable','Reapply','RouteOn','RouteOff','Test')]
     [string]$Mode = 'Edit',
     [int]$PreviousPid,
     [string]$PlayerPath
@@ -328,11 +328,24 @@ try {
         'Synthetic TLS and REALITY profiles, local SOCKS5 handshake and route preservation verified.'
         exit 0
     }
+    if ($Mode -eq 'Reapply') {
+        if (-not (Test-Path -LiteralPath $profile -PathType Leaf)) {
+            throw 'VLESS profile is missing.'
+        }
+        Apply-Route $true
+        exit 0
+    }
+
     if ($Mode -eq 'Start' -or $Mode -eq 'Restart') {
         if (-not (Test-Path -LiteralPath $profile)) { exit 0 }
         $routing = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
         $rule = $routing.proxies | Select-Object -First 1
-        if ($Mode -eq 'Start' -and (Test-SpotiShitRoute $rule) -and $rule.appNames -notcontains $app) {
+        $serviceRunning = (Get-Service -Name $service).Status -eq 'Running'
+        $routeReady = $rule.socks5ProxyEndpoint -eq $endpoint -and
+            $rule.appNames -contains $app -and $rule.appNames -contains $soloist -and $serviceRunning
+        $installed = (Get-ItemProperty -LiteralPath 'HKCU:\Software\SpotiShit\Installer' -Name InstallFolder -ErrorAction SilentlyContinue).InstallFolder
+        if ($Mode -eq 'Start' -and -not $routeReady -and $installed -and
+            $PSScriptRoot -eq [IO.Path]::GetFullPath($installed).TrimEnd('\')) {
             Apply-Route $true
             $routing = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
             $rule = $routing.proxies | Select-Object -First 1
