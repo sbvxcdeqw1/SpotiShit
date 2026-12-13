@@ -156,7 +156,7 @@ where
                 if matches!(data.nav, Nav::Lyrics) {
                     data.navigate_back();
                 } else {
-                    data.show_now_playing = !data.show_now_playing;
+                    data.show_now_playing = Some(!data.show_now_playing.unwrap_or(false));
                 }
                 ctx.set_handled();
             }

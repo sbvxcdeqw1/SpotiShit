@@ -98,7 +98,8 @@ pub struct AppState {
     pub alerts: Vector<Alert>,
     pub finder: Finder,
     pub added_queue: Vector<QueueEntry>,
-    pub show_now_playing: bool,
+    /// Before the first track or manual toggle, the panel has no visibility preference.
+    pub show_now_playing: Option<bool>,
     pub spotify_dj_active: bool,
     pub starting_dj: bool,
     pub changing_dj_mix: bool,
@@ -198,7 +199,7 @@ impl AppState {
             common_ctx,
             alerts: Vector::new(),
             finder: Finder::new(),
-            show_now_playing: false,
+            show_now_playing: None,
             spotify_dj_active: false,
             starting_dj: false,
             changing_dj_mix: false,
@@ -303,7 +304,7 @@ impl AppState {
         self.playback.engine_duration = None;
         self.playback.seek_preview = None;
         if item.track().is_some_and(|track| !track.is_local) {
-            self.show_now_playing = true;
+            self.show_now_playing.get_or_insert(true);
             self.follow_lyrics = true;
         }
         self.common_ctx_mut().now_playing.take();
@@ -327,7 +328,7 @@ impl AppState {
             self.playback.seek_preview = None;
         }
         if !is_selected && item.track().is_some_and(|track| !track.is_local) {
-            self.show_now_playing = true;
+            self.show_now_playing.get_or_insert(true);
             self.follow_lyrics = true;
         }
         self.config.last_track = item.track().map(|track| track.id);

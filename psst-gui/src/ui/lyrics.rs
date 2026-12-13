@@ -134,7 +134,9 @@ pub fn visible_track(data: &AppState) -> Option<TrackId> {
 }
 
 pub(super) fn sidebar_open(data: &AppState) -> bool {
-    data.show_now_playing && !matches!(data.nav, Nav::Lyrics) && panel_available(data)
+    data.show_now_playing.unwrap_or(false)
+        && !matches!(data.nav, Nav::Lyrics)
+        && panel_available(data)
 }
 
 pub(super) fn panel_available(data: &AppState) -> bool {
