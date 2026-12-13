@@ -16,7 +16,10 @@ use std::{
     ffi::{c_char, CStr, CString},
     path::PathBuf,
     ptr,
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -59,8 +62,13 @@ fn start_engine(token: &str, cache_path: PathBuf) -> Result<AudioEngine, String>
             let setup = (|| {
                 let cache = Cache::new(cache_path)?;
                 let output = DefaultAudioOutput::open()?;
-                let player =
-                    Player::new(worker_session, worker_cdn, cache, PlaybackConfig::default(), &output);
+                let player = Player::new(
+                    worker_session,
+                    worker_cdn,
+                    cache,
+                    PlaybackConfig::default(),
+                    &output,
+                );
                 Ok::<_, Error>((output, player))
             })();
             let (_output, mut player) = match setup {
@@ -141,9 +149,12 @@ fn play(token: &str, tracks: &str, cache: &str) -> Result<(), String> {
     let items = ids
         .iter()
         .map(|id| {
-            let item_id = ItemId::from_base62(id, ItemIdType::Track)
-                .ok_or("Invalid Spotify track ID.")?;
-            Ok(PlaybackItem { item_id, norm_level: NormalizationLevel::Track })
+            let item_id =
+                ItemId::from_base62(id, ItemIdType::Track).ok_or("Invalid Spotify track ID.")?;
+            Ok(PlaybackItem {
+                item_id,
+                norm_level: NormalizationLevel::Track,
+            })
         })
         .collect::<Result<Vec<_>, &str>>()?;
     let mut slot = ENGINE.lock().unwrap();
@@ -158,7 +169,10 @@ fn play(token: &str, tracks: &str, cache: &str) -> Result<(), String> {
     *engine.snapshot.lock().unwrap() = json!({ "status": "loading", "track": ids[0] });
     engine
         .sender
-        .send(PlayerEvent::Command(PlayerCommand::LoadQueue { items, position: 0 }))
+        .send(PlayerEvent::Command(PlayerCommand::LoadQueue {
+            items,
+            position: 0,
+        }))
         .map_err(|_| "The Spotify player stopped responding.".into())
 }
 
@@ -174,9 +188,15 @@ pub unsafe extern "C" fn spotishit_ios_play(
         return c_string("Missing playback parameters.".into());
     }
     let result = (|| {
-        let token = unsafe { CStr::from_ptr(token) }.to_str().map_err(|error| error.to_string())?;
-        let tracks = unsafe { CStr::from_ptr(tracks_json) }.to_str().map_err(|error| error.to_string())?;
-        let cache = unsafe { CStr::from_ptr(cache_directory) }.to_str().map_err(|error| error.to_string())?;
+        let token = unsafe { CStr::from_ptr(token) }
+            .to_str()
+            .map_err(|error| error.to_string())?;
+        let tracks = unsafe { CStr::from_ptr(tracks_json) }
+            .to_str()
+            .map_err(|error| error.to_string())?;
+        let cache = unsafe { CStr::from_ptr(cache_directory) }
+            .to_str()
+            .map_err(|error| error.to_string())?;
         play(token, tracks, cache)
     })();
     result.err().map_or(ptr::null_mut(), c_string)
@@ -190,7 +210,9 @@ pub extern "C" fn spotishit_ios_control(action: i32, position_ms: u64) {
         2 => PlayerCommand::Next,
         3 => PlayerCommand::Previous,
         4 => PlayerCommand::Stop,
-        5 => PlayerCommand::Seek { position: Duration::from_millis(position_ms) },
+        5 => PlayerCommand::Seek {
+            position: Duration::from_millis(position_ms),
+        },
         _ => return,
     };
     if let Some(engine) = ENGINE.lock().unwrap().as_ref() {
@@ -201,7 +223,9 @@ pub extern "C" fn spotishit_ios_control(action: i32, position_ms: u64) {
 #[no_mangle]
 pub extern "C" fn spotishit_ios_state() -> *mut c_char {
     let slot = ENGINE.lock().unwrap();
-    let state = slot.as_ref().map(|engine| engine.snapshot.lock().unwrap().to_string());
+    let state = slot
+        .as_ref()
+        .map(|engine| engine.snapshot.lock().unwrap().to_string());
     state.map_or(ptr::null_mut(), c_string)
 }
 
@@ -218,7 +242,11 @@ pub unsafe extern "C" fn spotishit_ios_canvas_url(track: *const c_char) -> *mut 
     let Some(id) = ItemId::from_base62(track, ItemIdType::Track) else {
         return ptr::null_mut();
     };
-    let cdn = ENGINE.lock().unwrap().as_ref().map(|engine| engine.cdn.clone());
+    let cdn = ENGINE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|engine| engine.cdn.clone());
     cdn.and_then(|cdn| cdn.canvas_preview_url(id).ok().flatten())
         .map_or(ptr::null_mut(), |url| c_string(url.to_string()))
 }
@@ -228,7 +256,9 @@ pub extern "C" fn spotishit_ios_disconnect() {
     let engine = ENGINE.lock().unwrap().take();
     if let Some(engine) = engine {
         engine.disconnected.store(true, Ordering::Release);
-        let _ = engine.sender.send(PlayerEvent::Command(PlayerCommand::Stop));
+        let _ = engine
+            .sender
+            .send(PlayerEvent::Command(PlayerCommand::Stop));
         engine.session.shutdown();
     }
 }

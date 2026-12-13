@@ -35,8 +35,6 @@ enum CanvasArtwork {
         let transform = try await sourceTrack.load(.preferredTransform)
         let bounds = CGRect(origin: .zero, size: size).applying(transform).standardized
         guard bounds.width > 0, bounds.height > 0 else { throw CocoaError(.fileReadCorruptFile) }
-        if bounds.width == bounds.height { return source }
-
         let sourceRange = try await sourceTrack.load(.timeRange)
         let length = CMTimeMinimum(sourceRange.duration, CMTime(seconds: 8, preferredTimescale: 600))
         let composition = AVMutableComposition()

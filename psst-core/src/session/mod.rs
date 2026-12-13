@@ -114,7 +114,9 @@ impl SessionService {
 
     pub fn reusable_credentials(&self) -> Result<Credentials, Error> {
         self.connected()?;
-        self.connected.lock().as_ref()
+        self.connected
+            .lock()
+            .as_ref()
             .filter(|worker| !worker.has_terminated())
             .map(|worker| worker.credentials.clone())
             .ok_or(Error::SessionDisconnected)

@@ -255,9 +255,17 @@ impl Login5 {
             log::debug!("Auth token expired");
         }
 
-        let configured = session.config.lock().as_ref().map(|config| config.login_creds.clone());
+        let configured = session
+            .config
+            .lock()
+            .as_ref()
+            .map(|config| config.login_creds.clone());
         let login_creds = match configured {
-            Some(credentials) if credentials.username.is_some() && !credentials.auth_data.is_empty() => credentials,
+            Some(credentials)
+                if credentials.username.is_some() && !credentials.auth_data.is_empty() =>
+            {
+                credentials
+            }
             _ => session.reusable_credentials()?,
         };
         let Some(username) = login_creds.username else {
@@ -267,7 +275,10 @@ impl Login5 {
             .into());
         };
         if login_creds.auth_data.is_empty() {
-            return Err(Login5Error::InvalidState("Spotify returned empty reusable credentials".into()).into());
+            return Err(Login5Error::InvalidState(
+                "Spotify returned empty reusable credentials".into(),
+            )
+            .into());
         }
 
         log::debug!("Requesting new auth token");

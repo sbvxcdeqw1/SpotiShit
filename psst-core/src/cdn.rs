@@ -104,14 +104,22 @@ impl Cdn {
         let uri = format!("spotify:track:{}", track.to_base62());
         let access_token = self.login5.get_access_token(&self.session)?;
         let client_token = self.client_token_provider.get()?;
-        let response = self.agent
+        let response = self
+            .agent
             .post("https://spclient.wg.spotify.com/canvaz-cache/v0/canvases")
-            .header("Authorization", &format!("Bearer {}", access_token.access_token))
+            .header(
+                "Authorization",
+                &format!("Bearer {}", access_token.access_token),
+            )
             .header("client-token", &client_token)
             .header("Content-Type", "application/protobuf")
             .header("Accept", "application/protobuf")
             .send(canvas_request(&uri)?)?;
-        let bytes = response.into_body().with_config().limit(64 * 1024).read_to_vec()?;
+        let bytes = response
+            .into_body()
+            .with_config()
+            .limit(64 * 1024)
+            .read_to_vec()?;
         Ok(canvas_video(&bytes, &uri)?
             .and_then(|video| url::Url::parse(&video.url).ok())
             .filter(|url| {
@@ -119,9 +127,14 @@ impl Cdn {
                     && url.username().is_empty()
                     && url.password().is_none()
                     && url.host_str().is_some_and(|host| {
-                        ["spotify.com", "spotifycdn.com", "scdn.co"].iter().any(|domain| {
-                            host == *domain || host.strip_suffix(*domain).is_some_and(|prefix| prefix.ends_with('.'))
-                        })
+                        ["spotify.com", "spotifycdn.com", "scdn.co"]
+                            .iter()
+                            .any(|domain| {
+                                host == *domain
+                                    || host
+                                        .strip_suffix(*domain)
+                                        .is_some_and(|prefix| prefix.ends_with('.'))
+                            })
                     })
             }))
     }
