@@ -1,0 +1,63 @@
+name: Build iPhone prototype
+
+on:
+  push:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/build-ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: macos-15-intel
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Generate the Xcode project
+        run: |
+          brew list --versions xcodegen >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          (cd ios && xcodegen generate)
+      - name: Build for a physical iPhone
+        run: |
+          xcodebuild -project ios/SpotiShit.xcodeproj -scheme SpotiShit \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/Build CODE_SIGNING_ALLOWED=NO build
+      - name: Verify and package the unsigned app
+        run: |
+          set -euo pipefail
+          app=ios/Build/Build/Products/Release-iphoneos/SpotiShit.app
+          plutil -lint "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0:UISceneClassName' "$app/Info.plist" | grep -Fx CPTemplateApplicationScene
+          test "$(xcrun lipo -archs "$app/SpotiShit")" = arm64
+          xcrun vtool -show-build "$app/SpotiShit" | grep -E 'platform[[:space:]]+IOS$'
+          mkdir -p ios/Build/package/Payload
+          ditto "$app" ios/Build/package/Payload/SpotiShit.app
+          (cd ios/Build/package && zip -qry ../../SpotiShit-iOS-unsigned.ipa Payload)
+          unzip -tq ios/SpotiShit-iOS-unsigned.ipa
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SpotiShit-iOS-unsigned
+          path: ios/SpotiShit-iOS-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+  rust-ios:
+    name: Check the Rust audio engine on iOS
+    runs-on: macos-15-intel
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check psst-core for iPhone
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        run: |
+          export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          rustup target add aarch64-apple-ios
+          cargo check --locked -p psst-core --features cpal --target aarch64-apple-ios
