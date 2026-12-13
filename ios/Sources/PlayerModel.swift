@@ -10,6 +10,8 @@ struct Track: Identifiable, Codable, Equatable {
     let artist: String
     let audio: String
     var canvas: String?
+    var spotifyID: String? = nil
+    var spotifyArtwork: URL? = nil
 }
 
 @MainActor
@@ -33,6 +35,15 @@ final class PlayerModel: ObservableObject {
     private var timeObserver: Any?
     private var coverTask: Task<Void, Never>?
     private var observedItem: AVPlayerItem?
+    private var endObserver: NSObjectProtocol?
+    private let spotifyQueue = DispatchQueue(label: "SpotiShit.AudioEngine", qos: .userInitiated)
+    private var spotifyTask: Task<Void, Never>?
+    private var spotifyTrack: UUID?
+    private var spotifyCommandReady = false
+    private var spotifyWantsPlay = true
+    private var spotifyFinished = false
+    private var animatedArtwork: Any?
+    private var artworkTask: Task<Void, Never>?
 
     private init() {
         let index = documents.appendingPathComponent("tracks.json")
@@ -46,9 +57,20 @@ final class PlayerModel: ObservableObject {
         }
         rateObserver = player.observe(\.timeControlStatus) { [weak self] _, _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.spotifyTrack == nil else { return }
                 self.playing = self.player.timeControlStatus == .playing
                 self.publishNowPlaying()
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let item = note.object as? AVPlayerItem else { return }
+            Task { @MainActor in
+                guard let self, self.spotifyTrack == nil,
+                      let id = self.ids[ObjectIdentifier(item)],
+                      let next = self.nextTrack(after: id), next.spotifyID != nil else { return }
+                self.play(next.id)
             }
         }
         failureObserver = NotificationCenter.default.addObserver(
@@ -66,7 +88,7 @@ final class PlayerModel: ObservableObject {
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main
         ) { [weak self] time in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.spotifyTrack == nil else { return }
                 self.position = time.seconds.isFinite ? time.seconds : 0
                 let seconds = self.player.currentItem?.duration.seconds ?? 0
                 let newDuration = seconds.isFinite ? seconds : 0
@@ -95,7 +117,8 @@ final class PlayerModel: ObservableObject {
                 let artist = await string(.commonIdentifierArtist, in: metadata) ?? ""
                 let item = Track(id: id, title: title, artist: artist, audio: name, canvas: nil)
                 try save(tracks + [item])
-                if let last = player.items().last {
+                if let last = player.items().last,
+                   ids[ObjectIdentifier(last)] == tracks.dropLast().last?.id {
                     let queued = AVPlayerItem(url: file)
                     if player.canInsert(queued, after: last) {
                         ids[ObjectIdentifier(queued)] = id
@@ -107,6 +130,19 @@ final class PlayerModel: ObservableObject {
                 throw error
             }
         }
+    }
+
+    func addSpotifyTrack(from link: String) async throws {
+        let track = try await SpotifyAccess.shared.track(from: link)
+        if let saved = tracks.first(where: { $0.spotifyID == track.id }) {
+            play(saved.id)
+            return
+        }
+        let saved = Track(id: UUID(), title: track.name, artist: track.artists.map(\.name).joined(separator: ", "),
+                          audio: "", canvas: nil, spotifyID: track.id,
+                          spotifyArtwork: track.album.images.first?.url)
+        try save(tracks + [saved])
+        play(saved.id)
     }
 
     func importCanvas(_ source: URL, for id: UUID) async throws {
@@ -124,7 +160,10 @@ final class PlayerModel: ObservableObject {
             let old = updated[index].canvas
             updated[index].canvas = name
             try save(updated)
-            if current?.id == id { current = updated[index] }
+            if current?.id == id {
+                current = updated[index]
+                prepareArtwork()
+            }
             if let old { try? FileManager.default.removeItem(at: documents.appendingPathComponent(old)) }
         } catch {
             try? FileManager.default.removeItem(at: file)
@@ -138,9 +177,16 @@ final class PlayerModel: ObservableObject {
 
     func play(_ id: UUID) {
         guard let start = tracks.firstIndex(where: { $0.id == id }), activateAudio() else { return }
+        stopSpotify()
+        player.pause()
         player.removeAllItems()
         ids.removeAll()
-        for track in tracks[start...] {
+        observedItem = nil
+        if tracks[start].spotifyID != nil {
+            playSpotify(tracks[start])
+            return
+        }
+        for track in tracks[start...].prefix(while: { $0.spotifyID == nil }) {
             let item = AVPlayerItem(url: documents.appendingPathComponent(track.audio))
             let last = player.items().last
             if player.canInsert(item, after: last) {
@@ -153,6 +199,16 @@ final class PlayerModel: ObservableObject {
     }
 
     func resume() {
+        if let spotifyTrack {
+            guard activateAudio() else { return }
+            if spotifyFinished {
+                play(spotifyTrack)
+            } else {
+                spotifyWantsPlay = true
+                if spotifyCommandReady { commandSpotify(1) }
+            }
+            return
+        }
         if player.currentItem != nil {
             if activateAudio() { player.play() }
         } else if let first = tracks.first {
@@ -160,10 +216,18 @@ final class PlayerModel: ObservableObject {
         }
     }
 
-    func pause() { player.pause() }
+    func pause() {
+        if spotifyTrack != nil {
+            spotifyWantsPlay = false
+            if spotifyCommandReady { commandSpotify(0) }
+        } else {
+            player.pause()
+        }
+    }
 
     func next() {
         if player.items().count > 1 { player.advanceToNextItem() }
+        else if let id = current?.id, let next = nextTrack(after: id) { play(next.id) }
     }
 
     func previous() {
@@ -175,7 +239,127 @@ final class PlayerModel: ObservableObject {
     func seek(_ seconds: Double) {
         guard duration > 0 else { return }
         position = min(max(seconds, 0), duration)
-        player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+        if spotifyTrack != nil {
+            commandSpotify(5, milliseconds: UInt64(position * 1000))
+        } else {
+            player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+        }
+        publishNowPlaying()
+    }
+
+    private func nextTrack(after id: UUID) -> Track? {
+        guard let index = tracks.firstIndex(where: { $0.id == id }), index + 1 < tracks.count else { return nil }
+        return tracks[index + 1]
+    }
+
+    private func commandSpotify(_ action: Int32, milliseconds: UInt64 = 0) {
+        spotifyQueue.async { spotishit_ios_control(action, milliseconds) }
+    }
+
+    private func stopSpotify() {
+        spotifyTask?.cancel()
+        spotifyTask = nil
+        if spotifyTrack != nil { commandSpotify(4) }
+        spotifyTrack = nil
+        spotifyCommandReady = false
+        spotifyFinished = false
+    }
+
+    private struct SpotifyState: Decodable {
+        let status: String
+        let track: String?
+        let position: Double?
+        let duration: Double?
+        let error: String?
+    }
+
+    private func playSpotify(_ track: Track) {
+        guard let spotifyID = track.spotifyID else { return }
+        spotifyTrack = track.id
+        spotifyWantsPlay = true
+        playing = false
+        position = 0
+        duration = 0
+        current = track
+        cover = nil
+        coverTask?.cancel()
+        prepareArtwork()
+        if let url = track.spotifyArtwork {
+            coverTask = Task { [weak self] in
+                let data = try? await URLSession.shared.data(from: url).0
+                guard !Task.isCancelled, let self, self.current?.id == track.id, let data else { return }
+                self.cover = UIImage(data: data)
+                self.publishNowPlaying()
+            }
+        }
+        let cache = URL.cachesDirectory.appendingPathComponent("Spotify").path
+        spotifyTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let token = try await SpotifyAccess.shared.accessToken()
+                try Task.checkCancellation()
+                let queue = String(decoding: try JSONEncoder().encode([spotifyID]), as: UTF8.self)
+                let failure: String? = await withCheckedContinuation { continuation in
+                    spotifyQueue.async {
+                        guard let message = spotishit_ios_play(token, queue, cache) else {
+                            continuation.resume(returning: nil)
+                            return
+                        }
+                        defer { spotishit_ios_free(message) }
+                        continuation.resume(returning: String(cString: message))
+                    }
+                }
+                try Task.checkCancellation()
+                if let failure {
+                    finishSpotify(error: failure)
+                    return
+                }
+                spotifyCommandReady = true
+                var started = false
+                while !Task.isCancelled {
+                    if let state = readSpotifyState() {
+                        if state.track == spotifyID {
+                            if state.status == "error" {
+                                finishSpotify(error: state.error ?? "Ошибка воспроизведения Spotify.")
+                                return
+                            }
+                            let wasPlaying = playing
+                            let oldDuration = duration
+                            playing = state.status == "playing" && spotifyWantsPlay
+                            position = state.position ?? position
+                            duration = state.duration ?? duration
+                            if state.status == "playing" {
+                                started = true
+                                if !spotifyWantsPlay { commandSpotify(0) }
+                            }
+                            if wasPlaying != playing || oldDuration != duration { publishNowPlaying() }
+                        } else if started, state.status == "stopped" {
+                            finishSpotify(error: nil)
+                            if let next = nextTrack(after: track.id) { play(next.id) }
+                            return
+                        }
+                    }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if !Task.isCancelled { finishSpotify(error: error.localizedDescription) }
+            }
+        }
+    }
+
+    private func readSpotifyState() -> SpotifyState? {
+        guard let value = spotishit_ios_state() else { return nil }
+        defer { spotishit_ios_free(value) }
+        return try? JSONDecoder().decode(SpotifyState.self, from: Data(String(cString: value).utf8))
+    }
+
+    private func finishSpotify(error: String?) {
+        spotifyFinished = true
+        spotifyCommandReady = false
+        playing = false
+        self.error = error.map { "Spotify. \($0)" }
         publishNowPlaying()
     }
 
@@ -192,6 +376,7 @@ final class PlayerModel: ObservableObject {
     }
 
     private func updateCurrent() {
+        guard spotifyTrack == nil else { return }
         let item = player.currentItem
         guard observedItem !== item else { return }
         observedItem = item
@@ -201,7 +386,7 @@ final class PlayerModel: ObservableObject {
         current = tracks.first(where: { $0.id == id })
         cover = nil
         coverTask?.cancel()
-        publishNowPlaying()
+        prepareArtwork()
         guard let asset = item?.asset else { return }
         coverTask = Task { [weak self] in
             let metadata = (try? await asset.load(.commonMetadata)) ?? []
@@ -224,13 +409,29 @@ final class PlayerModel: ObservableObject {
             MPMediaItemPropertyTitle: current.title,
             MPMediaItemPropertyArtist: current.artist,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
-            MPNowPlayingInfoPropertyPlaybackRate: playing ? player.rate : 0
+            MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0
         ]
         if duration > 0 { metadata[MPMediaItemPropertyPlaybackDuration] = duration }
         if let cover {
             metadata[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: cover.size) { _ in cover }
         }
+        if #available(iOS 26, *), let artwork = animatedArtwork as? MPMediaItemAnimatedArtwork {
+            metadata[MPNowPlayingInfoProperty1x1AnimatedArtwork] = artwork
+        }
         center.nowPlayingInfo = metadata
+    }
+
+    private func prepareArtwork() {
+        artworkTask?.cancel()
+        animatedArtwork = nil
+        publishNowPlaying()
+        guard #available(iOS 26, *), let current, let url = canvasURL(for: current) else { return }
+        artworkTask = Task { [weak self] in
+            let artwork = await CanvasArtwork.make(from: url)
+            guard !Task.isCancelled, let self, self.current == current else { return }
+            self.animatedArtwork = artwork
+            self.publishNowPlaying()
+        }
     }
 
     private func installRemoteCommands() {

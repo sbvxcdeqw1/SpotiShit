@@ -14,7 +14,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.sbvxcdeqw1.spotishit
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
+        SWIFT_OBJC_BRIDGING_HEADER: engine/Bridge.h
+        LIBRARY_SEARCH_PATHS: "$(SRCROOT)/../target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS: "-lspotishit_ios_engine -lresolv -framework AudioToolbox -framework CoreAudio -framework Security -framework SystemConfiguration"
     scheme:
       gatherCoverageData: false

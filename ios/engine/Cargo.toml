@@ -1,0 +1,13 @@
+[package]
+name = "spotishit-ios-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[target.'cfg(target_os = "ios")'.dependencies]
+crossbeam-channel = "0.5.13"
+psst-core = { path = "../../psst-core", features = ["cpal"] }
+serde_json = "1.0.132"

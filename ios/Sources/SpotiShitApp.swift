@@ -24,6 +24,7 @@ private struct LibraryView: View {
     @State private var importing = false
     @State private var mode = ImportMode.audio
     @State private var showingPlayer = false
+    @State private var showingSpotify = false
 
     var body: some View {
         NavigationStack {
@@ -77,7 +78,11 @@ private struct LibraryView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Добавить музыку", systemImage: "plus") { openImport(.audio) }
                 }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Spotify", systemImage: "link") { showingSpotify = true }
+                }
             }
+            .sheet(isPresented: $showingSpotify) { SpotifyView(model: model) }
             .safeAreaInset(edge: .bottom) {
                 if let current = model.current {
                     HStack {
@@ -185,6 +190,63 @@ private struct LibraryView: View {
     private func openImport(_ selection: ImportMode) {
         mode = selection
         importing = true
+    }
+}
+
+private struct SpotifyView: View {
+    @ObservedObject var model: PlayerModel
+    @ObservedObject private var spotify = SpotifyAccess.shared
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("spotifyClientID") private var clientID = ""
+    @State private var link = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if spotify.connected {
+                    Section("Добавить трек") {
+                        TextField("Ссылка на трек Spotify", text: $link)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("Добавить и включить") {
+                            perform {
+                                try await model.addSpotifyTrack(from: link)
+                                dismiss()
+                            }
+                        }
+                        .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                } else {
+                    Section {
+                        TextField("Client ID", text: $clientID)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Link("Spotify Developer Dashboard", destination: URL(string: "https://developer.spotify.com/dashboard")!)
+                        Text("Укажи этот Redirect URI в настройках приложения Spotify")
+                        Text(SpotifyAccess.redirect).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                        Button("Войти через Spotify") { perform { try await spotify.signIn(clientID: clientID) } }
+                    }
+                }
+                if busy { ProgressView() }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .disabled(busy)
+            .navigationTitle("Spotify")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+        }
+    }
+
+    private func perform(_ action: @escaping @MainActor () async throws -> Void) {
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do { try await action() }
+            catch { self.error = error.localizedDescription }
+        }
     }
 }
 

@@ -4,6 +4,9 @@ on:
   push:
     paths:
       - 'ios/**'
+      - 'psst-core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - '.github/workflows/build-ios.yml'
   workflow_dispatch:
 
@@ -12,7 +15,7 @@ permissions:
 
 jobs:
   iphone:
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7
@@ -26,19 +29,3 @@ jobs:
           path: ios/SpotiShit-iOS-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
-
-  rust-ios:
-    name: Check the Rust audio engine on iOS
-    runs-on: macos-15-intel
-    timeout-minutes: 18
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Check psst-core for iPhone
-        env:
-          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        run: |
-          export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
-          rustup target add aarch64-apple-ios
-          cargo check --locked -p psst-core --features cpal --target aarch64-apple-ios
