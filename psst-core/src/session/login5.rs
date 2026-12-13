@@ -246,15 +246,6 @@ impl Login5 {
     pub fn get_access_token(&self, session: &SessionService) -> Result<Token, Error> {
         let mut cur_token = self.auth_token.lock();
 
-        let login_creds = session.config.lock().as_ref().unwrap().login_creds.clone();
-        let auth_data = login_creds.auth_data.clone();
-        if auth_data.is_empty() {
-            return Err(Login5Error::InvalidState(
-                "Tried to acquire access token without stored credentials".to_string(),
-            )
-            .into());
-        }
-
         if let Some(auth_token) = &*cur_token {
             if !auth_token.is_expired() {
                 return Ok(auth_token.clone());
@@ -264,12 +255,27 @@ impl Login5 {
             log::debug!("Auth token expired");
         }
 
+        let configured = session.config.lock().as_ref().map(|config| config.login_creds.clone());
+        let login_creds = match configured {
+            Some(credentials) if credentials.username.is_some() && !credentials.auth_data.is_empty() => credentials,
+            _ => session.reusable_credentials()?,
+        };
+        let Some(username) = login_creds.username else {
+            return Err(Login5Error::InvalidState(
+                "Tried to acquire access token without stored credentials".to_string(),
+            )
+            .into());
+        };
+        if login_creds.auth_data.is_empty() {
+            return Err(Login5Error::InvalidState("Spotify returned empty reusable credentials".into()).into());
+        }
+
         log::debug!("Requesting new auth token");
 
         // Conversion from psst protocol structs to librespot protocol structs
         let method = Login_method::StoredCredential(StoredCredential {
-            username: login_creds.username.clone().unwrap(),
-            data: auth_data,
+            username,
+            data: login_creds.auth_data,
             ..Default::default()
         });
 

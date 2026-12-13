@@ -219,6 +219,9 @@ private struct SpotifyView: View {
                         }
                         .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+                    Button("Выйти из Spotify", role: .destructive) {
+                        model.disconnectSpotify()
+                    }
                 } else {
                     Section {
                         TextField("Client ID", text: $clientID)

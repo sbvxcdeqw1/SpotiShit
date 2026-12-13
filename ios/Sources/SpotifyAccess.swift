@@ -1,6 +1,7 @@
 import AuthenticationServices
 import CryptoKit
 import Foundation
+import Security
 import UIKit
 
 struct SpotifyTrack: Decodable {
@@ -27,6 +28,16 @@ final class SpotifyAccess: NSObject, ObservableObject, ASWebAuthenticationPresen
     private var token: Token?
     private var clientID = ""
     private var refresh: Task<Token, Error>?
+    private struct SavedSession: Codable {
+        let clientID: String
+        let refreshToken: String
+    }
+
+    private static let keychainItem: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "io.github.sbvxcdeqw1.spotishit",
+        kSecAttrAccount as String: "spotify-refresh"
+    ]
 
     private struct Token: Decodable {
         let accessToken: String
@@ -36,6 +47,30 @@ final class SpotifyAccess: NSObject, ObservableObject, ASWebAuthenticationPresen
 
     private var expiresAt = Date.distantPast
     private var refreshToken: String?
+
+    private override init() {
+        super.init()
+        var item = Self.keychainItem
+        item[kSecReturnData as String] = true
+        item[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        if SecItemCopyMatching(item as CFDictionary, &result) == errSecSuccess,
+           let data = result as? Data, let saved = try? JSONDecoder().decode(SavedSession.self, from: data) {
+            clientID = saved.clientID
+            refreshToken = saved.refreshToken
+            connected = true
+        }
+    }
+
+    func signOut() {
+        refresh?.cancel()
+        refresh = nil
+        token = nil
+        refreshToken = nil
+        expiresAt = .distantPast
+        connected = false
+        SecItemDelete(Self.keychainItem as CFDictionary)
+    }
 
     func signIn(clientID: String) async throws {
         let clientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -97,9 +132,15 @@ final class SpotifyAccess: NSObject, ObservableObject, ASWebAuthenticationPresen
         }
         refresh = task
         defer { refresh = nil }
-        let token = try await task.value
-        store(token)
-        return token.accessToken
+        do {
+            let token = try await task.value
+            guard !task.isCancelled else { throw CancellationError() }
+            store(token)
+            return token.accessToken
+        } catch SpotifyError.response(400) {
+            signOut()
+            throw SpotifyError.signIn
+        }
     }
 
     func track(from input: String) async throws -> SpotifyTrack {
@@ -147,6 +188,16 @@ final class SpotifyAccess: NSObject, ObservableObject, ASWebAuthenticationPresen
         refreshToken = token.refreshToken ?? refreshToken
         expiresAt = Date().addingTimeInterval(token.expiresIn)
         connected = true
+        guard let refreshToken,
+              let data = try? JSONEncoder().encode(SavedSession(clientID: clientID, refreshToken: refreshToken))
+        else { return }
+        let attributes: [String: Any] = [kSecValueData as String: data]
+        if SecItemUpdate(Self.keychainItem as CFDictionary, attributes as CFDictionary) == errSecItemNotFound {
+            var item = Self.keychainItem
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(item as CFDictionary, nil)
+        }
     }
 }
 

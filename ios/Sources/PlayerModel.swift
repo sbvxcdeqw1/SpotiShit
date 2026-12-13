@@ -24,6 +24,7 @@ final class PlayerModel: ObservableObject {
     @Published private(set) var position = 0.0
     @Published private(set) var duration = 0.0
     @Published private(set) var cover: UIImage?
+    @Published private var downloadedCanvas: URL?
     @Published var error: String?
 
     private let player = AVQueuePlayer()
@@ -37,6 +38,7 @@ final class PlayerModel: ObservableObject {
     private var observedItem: AVPlayerItem?
     private var endObserver: NSObjectProtocol?
     private let spotifyQueue = DispatchQueue(label: "SpotiShit.AudioEngine", qos: .userInitiated)
+    private let spotifyCanvasQueue = DispatchQueue(label: "SpotiShit.Canvas", qos: .utility)
     private var spotifyTask: Task<Void, Never>?
     private var spotifyTrack: UUID?
     private var spotifyCommandReady = false
@@ -44,6 +46,7 @@ final class PlayerModel: ObservableObject {
     private var spotifyFinished = false
     private var animatedArtwork: Any?
     private var artworkTask: Task<Void, Never>?
+    private var spotifyCanvasTask: Task<Void, Never>?
 
     private init() {
         let index = documents.appendingPathComponent("tracks.json")
@@ -172,7 +175,9 @@ final class PlayerModel: ObservableObject {
     }
 
     func canvasURL(for track: Track) -> URL? {
-        track.canvas.map { documents.appendingPathComponent($0) }
+        if let canvas = track.canvas { return documents.appendingPathComponent(canvas) }
+        guard track.spotifyID != nil, spotifyTrack == track.id else { return nil }
+        return downloadedCanvas
     }
 
     func play(_ id: UUID) {
@@ -259,10 +264,28 @@ final class PlayerModel: ObservableObject {
     private func stopSpotify() {
         spotifyTask?.cancel()
         spotifyTask = nil
+        spotifyCanvasTask?.cancel()
+        spotifyCanvasTask = nil
+        downloadedCanvas = nil
         if spotifyTrack != nil { commandSpotify(4) }
         spotifyTrack = nil
         spotifyCommandReady = false
         spotifyFinished = false
+    }
+
+    func disconnectSpotify() {
+        if spotifyTrack != nil {
+            stopSpotify()
+            current = nil
+            playing = false
+            cover = nil
+            position = 0
+            duration = 0
+            coverTask?.cancel()
+            prepareArtwork()
+        }
+        spotifyQueue.async { spotishit_ios_disconnect() }
+        SpotifyAccess.shared.signOut()
     }
 
     private struct SpotifyState: Decodable {
@@ -315,6 +338,7 @@ final class PlayerModel: ObservableObject {
                     return
                 }
                 spotifyCommandReady = true
+                loadSpotifyCanvas(for: track, spotifyID: spotifyID)
                 var started = false
                 while !Task.isCancelled {
                     if let state = readSpotifyState() {
@@ -346,6 +370,49 @@ final class PlayerModel: ObservableObject {
             } catch {
                 if !Task.isCancelled { finishSpotify(error: error.localizedDescription) }
             }
+        }
+    }
+
+    private func loadSpotifyCanvas(for track: Track, spotifyID: String) {
+        guard track.canvas == nil else { return }
+        let destination = URL.cachesDirectory.appendingPathComponent("spotify-\(spotifyID).mp4")
+        spotifyCanvasTask = Task { [weak self] in
+            guard let self else { return }
+            if !FileManager.default.fileExists(atPath: destination.path) {
+                let source: URL? = await withCheckedContinuation { pending in
+                    spotifyCanvasQueue.async {
+                        guard let raw = spotishit_ios_canvas_url(spotifyID) else {
+                            pending.resume(returning: nil)
+                            return
+                        }
+                        defer { spotishit_ios_free(raw) }
+                        pending.resume(returning: URL(string: String(cString: raw)))
+                    }
+                }
+                guard !Task.isCancelled, let source else { return }
+                do {
+                    let request = URLRequest(url: source, timeoutInterval: 12)
+                    let (file, response) = try await URLSession.shared.download(for: request)
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    try Task.checkCancellation()
+                    guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                          let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                          (1...16_777_216).contains(bytes) else { return }
+                    let staging = URL.cachesDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+                    defer { try? FileManager.default.removeItem(at: staging) }
+                    try FileManager.default.moveItem(at: file, to: staging)
+                    let asset = AVURLAsset(url: staging)
+                    let video = try await asset.loadTracks(withMediaType: .video)
+                    guard try await asset.load(.isPlayable), !video.isEmpty else { return }
+                    try Task.checkCancellation()
+                    try FileManager.default.moveItem(at: staging, to: destination)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, self.current == track else { return }
+            downloadedCanvas = destination
+            prepareArtwork()
         }
     }
 

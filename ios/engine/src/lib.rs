@@ -4,7 +4,7 @@ use crossbeam_channel::Sender;
 use psst_core::{
     audio::{normalize::NormalizationLevel, output::DefaultAudioOutput},
     cache::Cache,
-    cdn::Cdn,
+    cdn::{Cdn, CdnHandle},
     connection::Credentials,
     error::Error,
     item_id::{ItemId, ItemIdType},
@@ -16,7 +16,7 @@ use std::{
     ffi::{c_char, CStr, CString},
     path::PathBuf,
     ptr,
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -24,8 +24,10 @@ use std::{
 struct AudioEngine {
     session: SessionService,
     access_token: String,
+    cdn: CdnHandle,
     sender: Sender<PlayerEvent>,
     snapshot: Arc<Mutex<Value>>,
+    disconnected: Arc<AtomicBool>,
 }
 
 static ENGINE: Mutex<Option<AudioEngine>> = Mutex::new(None);
@@ -46,16 +48,19 @@ fn start_engine(token: &str, cache_path: PathBuf) -> Result<AudioEngine, String>
     let snapshot = Arc::new(Mutex::new(json!({ "status": "stopped" })));
     let (ready, result) = crossbeam_channel::bounded(1);
     let worker_session = session.clone();
+    let cdn = Cdn::new(session.clone(), None).map_err(|error| error.to_string())?;
+    let worker_cdn = cdn.clone();
     let worker_snapshot = snapshot.clone();
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let worker_disconnected = disconnected.clone();
     thread::Builder::new()
         .name("ios-spotify-player".into())
         .spawn(move || {
             let setup = (|| {
-                let cdn = Cdn::new(worker_session.clone(), None)?;
                 let cache = Cache::new(cache_path)?;
                 let output = DefaultAudioOutput::open()?;
                 let player =
-                    Player::new(worker_session, cdn, cache, PlaybackConfig::default(), &output);
+                    Player::new(worker_session, worker_cdn, cache, PlaybackConfig::default(), &output);
                 Ok::<_, Error>((output, player))
             })();
             let (_output, mut player) = match setup {
@@ -73,6 +78,9 @@ fn start_engine(token: &str, cache_path: PathBuf) -> Result<AudioEngine, String>
                 update_snapshot(&mut state, &event);
                 drop(state);
                 player.handle(event);
+                if worker_disconnected.load(Ordering::Acquire) {
+                    break;
+                }
             }
         })
         .map_err(|error| error.to_string())?;
@@ -82,8 +90,10 @@ fn start_engine(token: &str, cache_path: PathBuf) -> Result<AudioEngine, String>
     Ok(AudioEngine {
         session,
         access_token: token.to_owned(),
+        cdn,
         sender,
         snapshot,
+        disconnected,
     })
 }
 
@@ -193,6 +203,34 @@ pub extern "C" fn spotishit_ios_state() -> *mut c_char {
     let slot = ENGINE.lock().unwrap();
     let state = slot.as_ref().map(|engine| engine.snapshot.lock().unwrap().to_string());
     state.map_or(ptr::null_mut(), c_string)
+}
+
+/// # Safety
+/// The track must be a valid null-terminated string for this call.
+#[no_mangle]
+pub unsafe extern "C" fn spotishit_ios_canvas_url(track: *const c_char) -> *mut c_char {
+    if track.is_null() {
+        return ptr::null_mut();
+    }
+    let Ok(track) = (unsafe { CStr::from_ptr(track) }).to_str() else {
+        return ptr::null_mut();
+    };
+    let Some(id) = ItemId::from_base62(track, ItemIdType::Track) else {
+        return ptr::null_mut();
+    };
+    let cdn = ENGINE.lock().unwrap().as_ref().map(|engine| engine.cdn.clone());
+    cdn.and_then(|cdn| cdn.canvas_preview_url(id).ok().flatten())
+        .map_or(ptr::null_mut(), |url| c_string(url.to_string()))
+}
+
+#[no_mangle]
+pub extern "C" fn spotishit_ios_disconnect() {
+    let engine = ENGINE.lock().unwrap().take();
+    if let Some(engine) = engine {
+        engine.disconnected.store(true, Ordering::Release);
+        let _ = engine.sender.send(PlayerEvent::Command(PlayerCommand::Stop));
+        engine.session.shutdown();
+    }
 }
 
 /// # Safety

@@ -103,12 +103,20 @@ impl SessionService {
                     .ok_or(Error::SessionDisconnected)?
                     .clone(),
             )?;
-            let worker = SessionWorker::run(connection.transport);
+            let worker = SessionWorker::run(connection.transport, connection.credentials);
             connected.replace(worker);
         }
         connected
             .as_ref()
             .map(SessionWorker::handle)
+            .ok_or(Error::SessionDisconnected)
+    }
+
+    pub fn reusable_credentials(&self) -> Result<Credentials, Error> {
+        self.connected()?;
+        self.connected.lock().as_ref()
+            .filter(|worker| !worker.has_terminated())
+            .map(|worker| worker.credentials.clone())
             .ok_or(Error::SessionDisconnected)
     }
 
@@ -171,6 +179,7 @@ impl SessionConnection {
 }
 
 pub struct SessionWorker {
+    credentials: Credentials,
     sender: Sender<DispatchCmd>,
     decoding_thread: JoinHandle<()>,
     encoding_thread: JoinHandle<()>,
@@ -179,11 +188,12 @@ pub struct SessionWorker {
 }
 
 impl SessionWorker {
-    pub fn run(transport: Transport) -> Self {
+    pub fn run(transport: Transport, credentials: Credentials) -> Self {
         let (disp_send, disp_recv) = unbounded();
         let (msg_send, msg_recv) = unbounded();
         let terminated = Arc::new(AtomicBool::new(false));
         Self {
+            credentials,
             decoding_thread: {
                 let decoder = transport.decoder;
                 let disp_send = disp_send.clone();
